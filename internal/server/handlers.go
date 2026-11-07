@@ -229,10 +229,8 @@ func (s *Server) handleLibrary(w http.ResponseWriter, r *http.Request) {
 		s.libMu.Unlock()
 	}
 
-	var statsPtr *models.Stats
-	if stats, err := s.Store.CollectStats(); err == nil {
-		statsPtr = &stats
-	}
+	// Skip CollectStats here — it walks the whole tree (BytesInTree). Counts come
+	// from /api/stats or move responses; this endpoint only lists + bucket size.
 	var dirSize int64
 	if n, err := s.Store.BucketDirSize(bucket); err == nil {
 		dirSize = n
@@ -243,7 +241,6 @@ func (s *Server) handleLibrary(w http.ResponseWriter, r *http.Request) {
 		Photos:       photos,
 		Bursts:       bursts,
 		Singles:      singles,
-		Stats:        statsPtr,
 		DirSizeBytes: dirSize,
 	})
 }
@@ -279,10 +276,6 @@ func (s *Server) handleDetectBursts(w http.ResponseWriter, r *http.Request) {
 	}
 	s.libMu.Unlock()
 
-	var statsPtr *models.Stats
-	if stats, err := s.Store.CollectStats(); err == nil {
-		statsPtr = &stats
-	}
 	var dirSize int64
 	if n, err := s.Store.BucketDirSize(bucket); err == nil {
 		dirSize = n
@@ -293,7 +286,6 @@ func (s *Server) handleDetectBursts(w http.ResponseWriter, r *http.Request) {
 		Photos:       photos,
 		Bursts:       bursts,
 		Singles:      singles,
-		Stats:        statsPtr,
 		DirSizeBytes: dirSize,
 	})
 }

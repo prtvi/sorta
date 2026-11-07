@@ -1277,7 +1277,8 @@ kbd {
 .detect-overlay {
   position: fixed;
   inset: 0;
-  z-index: 80;
+  /* Above body.sorta-css-fullscreen .app (9999) — portal mounts on document.body. */
+  z-index: 10050;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1454,9 +1455,14 @@ kbd {
   display: flex;
   align-items: center;
   justify-content: center;
-  z-index: 1000;
+  /* Above body.sorta-css-fullscreen .app (9999) — portals mount on document.body. */
+  z-index: 10050;
   padding: var(--space-4);
   overflow: auto;
+}
+
+.confirm-modal {
+  z-index: 10060;
 }
 
 .library-viewer {

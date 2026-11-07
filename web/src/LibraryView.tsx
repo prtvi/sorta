@@ -28,6 +28,7 @@ import {
   type SessionStats,
   type Stats,
   type ToastTone,
+  type UndoPhoto,
   toastToneForBucket,
 } from './api'
 import { formatDirSize } from './format'
@@ -39,8 +40,10 @@ import ZoomableImage from './ZoomableImage'
 
 type Props = {
   active?: boolean
-  /** Bumps when Cull moves files so a kept-alive Library can refresh. */
+  /** Bumps when Cull/Compare moves files so a kept-alive Library can refresh. */
   libraryEpoch?: number
+  /** Buckets touched by the latest epoch bump; `'all'` clears every cache. */
+  libraryTouch?: Bucket[] | 'all'
   /** Bumps when parent explicitly opens a bucket (e.g. from Cull done screen). */
   jumpToken?: number
   initialBucket?: Bucket
@@ -105,6 +108,7 @@ function matchPhotoName(name: string, query: string): boolean {
 export default function LibraryView({
   active = true,
   libraryEpoch = 0,
+  libraryTouch = 'all',
   jumpToken = 0,
   initialBucket = 'root',
   initialPhoto,
@@ -142,6 +146,7 @@ export default function LibraryView({
   const [starredOnly, setStarredOnly] = useState(false)
   const [showNames, setShowNames] = useState(false)
   const [busy, setBusy] = useState(false)
+  const busyRef = useRef(false)
   const [detecting, setDetecting] = useState(false)
   const [confirm, setConfirm] = useState<{ to: Bucket; names: string[] } | null>(null)
   const [dragOver, setDragOver] = useState<Bucket | null>(null)
@@ -222,29 +227,6 @@ export default function LibraryView({
     }
   }, [])
 
-  const refreshDirSize = useCallback(async (b: Bucket) => {
-    try {
-      const data = await fetchLibrary(b)
-      cacheRef.current.set(b, data)
-      setDirSizeBytes(typeof data.dir_size_bytes === 'number' ? data.dir_size_bytes : null)
-    } catch {
-      /* keep prior size */
-    }
-  }, [])
-
-  const prefetchOthers = useCallback((current: Bucket) => {
-    window.setTimeout(() => {
-      for (const b of LIBRARY_BUCKETS) {
-        if (b === current || cacheRef.current.has(b)) continue
-        void fetchLibrary(b)
-          .then((data) => {
-            cacheRef.current.set(b, data)
-          })
-          .catch(() => {})
-      }
-    }, 300)
-  }, [])
-
   const loadBucket = useCallback(
     async (b: Bucket, focusName?: string, opts?: { force?: boolean }) => {
       const gen = ++loadGen.current
@@ -255,10 +237,14 @@ export default function LibraryView({
         cacheRef.current.delete(b)
       }
 
+      // Warm cache: paint instantly and skip the network (tabs stay snappy).
       if (cached) {
         applyLibraryData(b, cached, focusName)
         setListLoading(false)
-      } else if (!opts?.force) {
+        return
+      }
+
+      if (!opts?.force) {
         // Switching tabs without cache — clear stale grid so we never show the
         // previous bucket's photos (or a false "No photos") under the new label.
         setPhotos([])
@@ -280,13 +266,18 @@ export default function LibraryView({
         applyLibraryData(b, data, focusName)
         setListLoading(false)
         if (data.stats) {
-          void fetchStats()
-            .then((s) => onStats(s.filesystem, s.session))
-            .catch(() => {})
+          applyCountsFromStats(data.stats)
+          onStats(data.stats, {
+            reviewed: 0,
+            liked: 0,
+            shortlisted: 0,
+            disliked: 0,
+            sharing: 0,
+            avg_decision_seconds: 0,
+          })
         } else {
           void refreshCounts()
         }
-        prefetchOthers(b)
         // Quietly retry missing/failed previews for this bucket (no gate).
         // Posted is excluded from boot warmup; tiles also retry via PreviewImg.
         if (data.photos.length > 0 && (!areDirectoryPreviewsReady() || b === 'posted')) {
@@ -298,7 +289,7 @@ export default function LibraryView({
         onToast(e instanceof Error ? e.message : 'Could not load library', 'error')
       }
     },
-    [applyLibraryData, onToast, onStats, prefetchOthers, refreshCounts],
+    [applyLibraryData, applyCountsFromStats, onToast, onStats, refreshCounts],
   )
 
   useEffect(() => {
@@ -323,10 +314,17 @@ export default function LibraryView({
     if (seenEpoch.current === libraryEpoch) return
     seenEpoch.current = libraryEpoch
     if (libraryEpoch === 0) return
-    // Cull/undo changed files — refresh list. Previews survive moves (basename cache keys).
-    libraryDataCache.clear()
-    void loadBucket(bucket, undefined, { force: true })
-  }, [active, libraryEpoch, bucket, loadBucket])
+    // Cull/Compare/undo changed files — drop only touched caches, reload if viewing one.
+    if (libraryTouch === 'all') {
+      invalidateCache()
+      void loadBucket(bucket, undefined, { force: true })
+      return
+    }
+    invalidateCache(...libraryTouch)
+    if (libraryTouch.includes(bucket)) {
+      void loadBucket(bucket, undefined, { force: true })
+    }
+  }, [active, libraryEpoch, libraryTouch, bucket, loadBucket, invalidateCache])
 
   const seenJump = useRef(jumpToken)
   useEffect(() => {
@@ -537,10 +535,12 @@ export default function LibraryView({
   )
 
   const targets = useCallback(() => {
+    // Fullscreen viewer always decides the open photo (ignore grid selection).
+    if (viewer) return [viewer.name]
     if (selected.size > 0) return [...selected]
     const p = visiblePhotos[focused]
     return p ? [p.name] : []
-  }, [selected, visiblePhotos, focused])
+  }, [viewer, selected, visiblePhotos, focused])
 
   const advanceViewerAfterRemove = useCallback(
     (prev: Photo[], removed: Set<string>) => {
@@ -566,11 +566,12 @@ export default function LibraryView({
 
   const doMove = useCallback(
     async (names: string[], to: Bucket) => {
-      if (names.length === 0 || to === bucket || busy) return
+      if (names.length === 0 || to === bucket || busyRef.current) return
       if (!bucketAllowsMoves(bucket) || !bucketAllowsMoves(to)) {
         onToast(POSTED_READONLY_MSG, 'neutral')
         return
       }
+      busyRef.current = true
       setBusy(true)
       try {
         if (names.length === 1) {
@@ -588,7 +589,17 @@ export default function LibraryView({
             return n
           })
           invalidateCache(bucket, to)
-          onStats(res.stats, (await fetchStats()).session)
+          if (res.stats) {
+            applyCountsFromStats(res.stats)
+            onStats(res.stats, {
+              reviewed: 0,
+              liked: 0,
+              shortlisted: 0,
+              disliked: 0,
+              sharing: 0,
+              avg_decision_seconds: 0,
+            })
+          }
         } else {
           const res = await movePhotosBulk(
             names.map((filename) => ({ filename, from: bucket })),
@@ -603,40 +614,64 @@ export default function LibraryView({
           setSingles((prev) => prev.filter((p) => !ok.has(p.name)))
           setSelected(new Set())
           invalidateCache(bucket, to)
-          onStats(res.stats, (await fetchStats()).session)
+          if (res.stats) {
+            applyCountsFromStats(res.stats)
+            onStats(res.stats, {
+              reviewed: 0,
+              liked: 0,
+              shortlisted: 0,
+              disliked: 0,
+              sharing: 0,
+              avg_decision_seconds: 0,
+            })
+          }
           if (res.failedCount > 0) {
             onToast(`Moved ${res.movedCount}. ${res.failedCount} could not be moved.`, 'error')
           } else {
             onToast(`Moved ${res.movedCount} photos to ${bucketLabel(to)}`, toastToneForBucket(to))
           }
         }
-        await Promise.all([refreshCounts(), refreshDirSize(bucket)])
         shownAt.current = Date.now()
       } catch (e) {
         onToast(e instanceof Error ? e.message : 'Move failed', 'error')
       } finally {
+        busyRef.current = false
         setBusy(false)
         setConfirm(null)
       }
     },
-    [bucket, busy, advanceViewerAfterRemove, onStats, onToast, refreshCounts, refreshDirSize, invalidateCache],
+    [bucket, advanceViewerAfterRemove, applyCountsFromStats, onStats, onToast, invalidateCache],
   )
 
   const requestMove = useCallback(
     (to: Bucket) => {
-      if (!bucketAllowsMoves(bucket) || !bucketAllowsMoves(to)) return
+      if (!bucketAllowsMoves(bucket) || !bucketAllowsMoves(to)) {
+        onToast(POSTED_READONLY_MSG, 'neutral')
+        return
+      }
+      if (to === bucket) {
+        onToast(`Already in ${bucketLabel(to)}`, 'neutral')
+        return
+      }
       const names = targets()
-      if (names.length === 0) return
+      if (names.length === 0) {
+        onToast('Nothing selected', 'neutral')
+        return
+      }
       if (names.length > 1) {
         setConfirm({ to, names })
         return
       }
       void doMove(names, to)
     },
-    [targets, doMove, bucket],
+    [targets, doMove, bucket, onToast],
   )
 
   const runUndo = useCallback(async () => {
+    if (busyRef.current) return
+    busyRef.current = true
+    setBusy(true)
+    let restore: UndoPhoto | undefined
     try {
       const res = await undoLast()
       if (!res.success) {
@@ -644,12 +679,39 @@ export default function LibraryView({
         return
       }
       invalidateCache()
-      await loadBucket(bucket, undefined, { force: true })
+      if (res.stats) {
+        applyCountsFromStats(res.stats)
+        onStats(res.stats, {
+          reviewed: 0,
+          liked: 0,
+          shortlisted: 0,
+          disliked: 0,
+          sharing: 0,
+          avg_decision_seconds: 0,
+        })
+      }
+      const restored = res.photos ?? []
+      restore =
+        (res.photo ? restored.find((p) => p.name === res.photo) : undefined) ?? restored[0]
       onToast(res.count && res.count > 1 ? `Undid ${res.count} photos` : 'Undone', 'neutral')
     } catch (e) {
       onToast(e instanceof Error ? e.message : 'Undo failed', 'error')
+    } finally {
+      busyRef.current = false
+      setBusy(false)
     }
-  }, [bucket, loadBucket, onToast, invalidateCache])
+
+    if (!restore) {
+      void loadBucket(bucket, undefined, { force: true })
+      return
+    }
+
+    // Reload the bucket the photo returned to, then reopen it in the viewer.
+    await loadBucket(restore.bucket, restore.name, { force: true })
+    const bust = restore.url.includes('?') ? '&' : '?'
+    setViewer({ name: restore.name, url: `${restore.url}${bust}u=${Date.now()}` })
+    shownAt.current = Date.now()
+  }, [bucket, loadBucket, onToast, onStats, applyCountsFromStats, invalidateCache])
 
   const exportPhotoCount = exportNames?.length ?? photos.length
 
@@ -759,12 +821,24 @@ export default function LibraryView({
   }, [bucket, downloadFileList, onToast, selected])
 
   const runResetUnclassified = useCallback(async () => {
+    if (busyRef.current) return
+    busyRef.current = true
     setBusy(true)
     try {
       const res = await resetToUnclassified()
       setResetOpen(false)
       invalidateCache()
-      await loadBucket('root', undefined, { force: true })
+      if (res.stats) {
+        applyCountsFromStats(res.stats)
+        onStats(res.stats, {
+          reviewed: 0,
+          liked: 0,
+          shortlisted: 0,
+          disliked: 0,
+          sharing: 0,
+          avg_decision_seconds: 0,
+        })
+      }
       if (res.failedCount > 0) {
         onToast(`Moved ${res.movedCount} · ${res.failedCount} failed`, 'error')
       } else if (res.movedCount === 0) {
@@ -772,13 +846,14 @@ export default function LibraryView({
       } else {
         onToast(`Moved ${res.movedCount} photos to Unclassified`, 'root')
       }
-      onStats(res.stats, (await fetchStats()).session)
     } catch (e) {
       onToast(e instanceof Error ? e.message : 'Reset failed', 'error')
     } finally {
+      busyRef.current = false
       setBusy(false)
     }
-  }, [invalidateCache, loadBucket, onToast, onStats])
+    void loadBucket('root', undefined, { force: true })
+  }, [invalidateCache, loadBucket, onToast, onStats, applyCountsFromStats])
 
   const runDetectBursts = useCallback(async () => {
     if (detecting || photos.length === 0) return
@@ -803,7 +878,8 @@ export default function LibraryView({
 
   const runBurstKeep = useCallback(
     async (keepName: string) => {
-      if (busy || detecting) return
+      if (busyRef.current || detecting) return
+      busyRef.current = true
       setBusy(true)
       try {
         const res = await burstKeep(keepName, bucket)
@@ -817,16 +893,25 @@ export default function LibraryView({
         setSelected(new Set())
         invalidateCache()
         onToast(`Kept ${keepName} · discarded ${Math.max(0, res.moved.length - 1)}`, 'liked')
-        await Promise.all([refreshCounts(), refreshDirSize(bucket)])
-        const s = await fetchStats()
-        onStats(s.filesystem, s.session)
+        if (res.stats) {
+          applyCountsFromStats(res.stats)
+          onStats(res.stats, {
+            reviewed: 0,
+            liked: 0,
+            shortlisted: 0,
+            disliked: 0,
+            sharing: 0,
+            avg_decision_seconds: 0,
+          })
+        }
       } catch (e) {
         onToast(e instanceof Error ? e.message : 'Burst keep failed', 'error')
       } finally {
+        busyRef.current = false
         setBusy(false)
       }
     },
-    [bucket, busy, detecting, advanceViewerAfterRemove, onToast, onStats, refreshCounts, refreshDirSize, invalidateCache],
+    [bucket, detecting, advanceViewerAfterRemove, applyCountsFromStats, onStats, onToast, invalidateCache],
   )
 
   const toggleSelect = (name: string) => {
@@ -931,6 +1016,7 @@ export default function LibraryView({
       lastClickRef.current = index
       return
     }
+    if (searchOpen) closeSearch()
     setFocused(index)
     lastClickRef.current = index
     setViewer(photo)
@@ -1041,14 +1127,8 @@ export default function LibraryView({
         }
         return
       }
-      if (searchOpen) {
-        if (e.key === 'Escape') {
-          e.preventDefault()
-          closeSearch()
-        }
-        return
-      }
       if (viewer) {
+        if (searchOpen) closeSearch()
         if (e.key === 'i' || e.key === 'I') {
           e.preventDefault()
           setShowExif((p) => !p)
@@ -1103,6 +1183,13 @@ export default function LibraryView({
         } else if (e.key === 'Backspace' || ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z')) {
           e.preventDefault()
           void runUndo()
+        }
+        return
+      }
+      if (searchOpen) {
+        if (e.key === 'Escape') {
+          e.preventDefault()
+          closeSearch()
         }
         return
       }
@@ -1835,8 +1922,10 @@ export default function LibraryView({
               </div>
               <p className="filename">
                 {viewerBurst && viewerBurstIndex >= 0
-                  ? `${bucketLabel(bucket)} — burst ${viewerBurstIndex + 1} / ${viewerBurst.photos.length} · ${viewer.name}`
-                  : `${bucketLabel(bucket)} — ${focused + 1} / ${visiblePhotos.length} · ${viewer.name}`}
+                  ? `${bucketLabel(bucket)} — burst ${viewerBurstIndex + 1} / ${viewerBurst.photos.length}`
+                  : `${bucketLabel(bucket)} — ${focused + 1} / ${visiblePhotos.length}`}
+                {viewer.taken_at ? ` · ${viewer.taken_at}` : ''}
+                {` · ${viewer.name}`}
                 <span className="cull-nav-hint">
                   {bucketAllowsMoves(bucket)
                     ? ` · ← → browse · D S L T P${bucket !== 'root' ? ' U' : ''} decide`
@@ -1847,32 +1936,62 @@ export default function LibraryView({
                 {bucketAllowsMoves(bucket) && (
                   <>
                     {bucket !== 'disliked' && (
-                      <button type="button" className="btn btn--dislike" onClick={() => requestMove('disliked')}>
+                      <button
+                        type="button"
+                        className="btn btn--dislike"
+                        disabled={busy}
+                        onClick={() => requestMove('disliked')}
+                      >
                         Disliked <kbd>D</kbd>
                       </button>
                     )}
                     {bucket !== 'sharing' && (
-                      <button type="button" className="btn btn--sharing" onClick={() => requestMove('sharing')}>
+                      <button
+                        type="button"
+                        className="btn btn--sharing"
+                        disabled={busy}
+                        onClick={() => requestMove('sharing')}
+                      >
                         Sharing <kbd>S</kbd>
                       </button>
                     )}
                     {bucket !== 'liked' && (
-                      <button type="button" className="btn btn--like" onClick={() => requestMove('liked')}>
+                      <button
+                        type="button"
+                        className="btn btn--like"
+                        disabled={busy}
+                        onClick={() => requestMove('liked')}
+                      >
                         Liked <kbd>L</kbd>
                       </button>
                     )}
                     {bucket !== 'shortlisted' && (
-                      <button type="button" className="btn btn--shortlisted" onClick={() => requestMove('shortlisted')}>
+                      <button
+                        type="button"
+                        className="btn btn--shortlisted"
+                        disabled={busy}
+                        onClick={() => requestMove('shortlisted')}
+                      >
                         Shortlisted <kbd>T</kbd>
                       </button>
                     )}
                     {bucket !== 'posting' && (
-                      <button type="button" className="btn btn--posting" onClick={() => requestMove('posting')}>
+                      <button
+                        type="button"
+                        className="btn btn--posting"
+                        disabled={busy}
+                        onClick={() => requestMove('posting')}
+                      >
                         Posting <kbd>P</kbd>
                       </button>
                     )}
                     {bucket !== 'root' && (
-                      <button type="button" className="btn btn--neutral" onClick={() => requestMove('root')}>
+                      <button
+                        type="button"
+                        className="btn btn--neutral"
+                        disabled={busy}
+                        onClick={() => requestMove('root')}
+                      >
                         Unclassified <kbd>U</kbd>
                       </button>
                     )}
@@ -2010,6 +2129,13 @@ export default function LibraryView({
                 placeholder={`~/Desktop/sorta-${exportNames ? 'selected' : bucket}-export`}
                 onChange={(e) => setExportPath(e.target.value)}
                 onKeyDown={(e) => {
+                  if (e.key === 'Escape' && !exporting) {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    setExportOpen(false)
+                    setExportNames(null)
+                    return
+                  }
                   if (e.key === 'Enter' && !exporting) void runExportPhotos()
                 }}
                 autoFocus

@@ -97,6 +97,13 @@ export default function App() {
   const [libraryJumpToken, setLibraryJumpToken] = useState(0)
   const [libraryMounted, setLibraryMounted] = useState(false)
   const [libraryEpoch, setLibraryEpoch] = useState(0)
+  /** Buckets whose Library cache must drop; `'all'` on undo / unknown scope. */
+  const [libraryTouch, setLibraryTouch] = useState<Bucket[] | 'all'>('all')
+
+  const bumpLibrary = useCallback((buckets: Bucket[] | 'all') => {
+    setLibraryTouch(buckets)
+    setLibraryEpoch((n) => n + 1)
+  }, [])
   const [needsPath, setNeedsPath] = useState(false)
   const [pathBusy, setPathBusy] = useState(false)
   const [pathError, setPathError] = useState<string | null>(null)
@@ -121,11 +128,21 @@ export default function App() {
     }, 2800)
   }, [])
 
-  const persistSession = useCallback(async (mode: string, photo: string, bucket: string) => {
-    try {
-      await saveSession({ mode, lastPhoto: photo, lastBucket: bucket })
-    } catch {
-      /* non-fatal */
+  const sessionSaveTimer = useRef<number | null>(null)
+  const persistSession = useCallback((mode: string, photo: string, bucket: string) => {
+    // Resume position only — debounce so arrow-key browsing doesn't hit disk every frame.
+    if (sessionSaveTimer.current != null) window.clearTimeout(sessionSaveTimer.current)
+    sessionSaveTimer.current = window.setTimeout(() => {
+      sessionSaveTimer.current = null
+      void saveSession({ mode, lastPhoto: photo, lastBucket: bucket }).catch(() => {
+        /* non-fatal */
+      })
+    }, 750)
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (sessionSaveTimer.current != null) window.clearTimeout(sessionSaveTimer.current)
     }
   }, [])
 
@@ -382,7 +399,7 @@ export default function App() {
         await new Promise((r) => setTimeout(r, 220))
         setAnim(null)
         setStats(res.stats)
-        setLibraryEpoch((n) => n + 1)
+        bumpLibrary(['root', action])
         setPhotos((prev) => {
           const next = prev.filter((p) => p.name !== photo.name)
           setCurrentIndex(clampIndex(idx, next.length))
@@ -398,7 +415,7 @@ export default function App() {
         setBusy(false)
       }
     },
-    [topMode, showToast],
+    [topMode, showToast, bumpLibrary],
   )
 
   const toggleStar = useCallback(
@@ -451,7 +468,7 @@ export default function App() {
       }
 
       if (res.stats) setStats(res.stats)
-      setLibraryEpoch((n) => n + 1)
+      bumpLibrary('all')
 
       if (topMode === 'cull') {
         // Restore into the queue immediately — avoid full rescan/EXIF (slow).
@@ -474,20 +491,19 @@ export default function App() {
           setCurrentIndex(idx)
           setStatus('ready')
           restored.forEach((p) => preloadImage(p.url))
-        } else {
-          await refreshStats()
+        } else if (!res.stats) {
+          void refreshStats()
         }
       } else {
         showToast(res.count && res.count > 1 ? `Undid ${res.count}` : 'Undone', 'neutral')
       }
-      await refreshStats()
     } catch (e) {
       showToast(e instanceof Error ? e.message : 'Undo failed', 'error')
     } finally {
       busyRef.current = false
       setBusy(false)
     }
-  }, [topMode, showToast, refreshStats])
+  }, [topMode, showToast, refreshStats, bumpLibrary])
 
   useKeyboard(
     (e) => {
@@ -635,6 +651,7 @@ export default function App() {
           <LibraryView
             active={topMode === 'library' && subMode === 'browse'}
             libraryEpoch={libraryEpoch}
+            libraryTouch={libraryTouch}
             jumpToken={libraryJumpToken}
             initialBucket={libBucket}
             initialPhoto={libPhoto}
@@ -665,7 +682,10 @@ export default function App() {
             bucket={compareBucket}
             onExit={() => setSubMode('browse')}
             onToast={showToast}
-            onMoved={() => void refreshStats()}
+            onMoved={(from, to) => {
+              bumpLibrary([from, to])
+              void refreshStats()
+            }}
           />
         </div>
       )}
@@ -778,7 +798,9 @@ export default function App() {
                   )}
                 </div>
                 <p className="filename">
-                  Unclassified — {currentIndex + 1} / {photos.length} · {current.name}
+                  Unclassified — {currentIndex + 1} / {photos.length}
+                  {current.taken_at ? ` · ${current.taken_at}` : ''}
+                  {` · ${current.name}`}
                   <span className="cull-nav-hint"> · ← → browse · D S L T P decide</span>
                 </p>
               </>

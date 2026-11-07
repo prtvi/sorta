@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
   bucketAllowsMoves,
@@ -24,7 +24,8 @@ type Props = {
   bucket: Bucket
   onExit: () => void
   onToast: (msg: string, tone?: ToastTone) => void
-  onMoved: () => void
+  /** Called after a successful move with the source and destination buckets. */
+  onMoved: (from: Bucket, to: Bucket) => void
 }
 
 function exifLines(meta: ExifMetadata | null): string[] {
@@ -41,6 +42,8 @@ export default function CompareMode({ photos, bucket, onExit, onToast, onMoved }
   const [exif, setExif] = useState<ExifMetadata | null>(null)
   const [starred, setStarred] = useState<Set<string>>(() => new Set())
   const [starBusy, setStarBusy] = useState(false)
+  const [moveBusy, setMoveBusy] = useState(false)
+  const moveBusyRef = useRef(false)
 
   const canMove = bucketAllowsMoves(bucket)
   const zoomedPhoto = zoomed ? photos[active] ?? null : null
@@ -78,14 +81,28 @@ export default function CompareMode({ photos, bucket, onExit, onToast, onMoved }
   const moveActive = useCallback(
     async (to: Bucket) => {
       const p = photos[active]
-      if (!p || !canMove || !bucketAllowsMoves(to) || to === bucket) return
+      if (!p || !canMove) return
+      if (!bucketAllowsMoves(to)) {
+        onToast(POSTED_READONLY_MSG, 'neutral')
+        return
+      }
+      if (to === bucket) {
+        onToast(`Already in ${bucketLabel(to)}`, 'neutral')
+        return
+      }
+      if (moveBusyRef.current) return
+      moveBusyRef.current = true
+      setMoveBusy(true)
       try {
         await movePhoto(p.name, bucket, to)
         onToast(`Moved ${p.name} to ${bucketLabel(to)}`, toastToneForBucket(to))
-        onMoved()
+        onMoved(bucket, to)
         onExit()
       } catch (e) {
         onToast(e instanceof Error ? e.message : 'Move failed', 'error')
+      } finally {
+        moveBusyRef.current = false
+        setMoveBusy(false)
       }
     },
     [photos, active, canMove, bucket, onToast, onMoved, onExit],
@@ -270,32 +287,62 @@ export default function CompareMode({ photos, bucket, onExit, onToast, onMoved }
         {canMove ? (
           <>
             {bucket !== 'disliked' && (
-              <button type="button" className="btn btn--dislike" onClick={() => void moveActive('disliked')}>
+              <button
+                type="button"
+                className="btn btn--dislike"
+                disabled={moveBusy}
+                onClick={() => void moveActive('disliked')}
+              >
                 Disliked <kbd>D</kbd>
               </button>
             )}
             {bucket !== 'sharing' && (
-              <button type="button" className="btn btn--sharing" onClick={() => void moveActive('sharing')}>
+              <button
+                type="button"
+                className="btn btn--sharing"
+                disabled={moveBusy}
+                onClick={() => void moveActive('sharing')}
+              >
                 Sharing <kbd>S</kbd>
               </button>
             )}
             {bucket !== 'liked' && (
-              <button type="button" className="btn btn--like" onClick={() => void moveActive('liked')}>
+              <button
+                type="button"
+                className="btn btn--like"
+                disabled={moveBusy}
+                onClick={() => void moveActive('liked')}
+              >
                 Liked <kbd>L</kbd>
               </button>
             )}
             {bucket !== 'shortlisted' && (
-              <button type="button" className="btn btn--shortlisted" onClick={() => void moveActive('shortlisted')}>
+              <button
+                type="button"
+                className="btn btn--shortlisted"
+                disabled={moveBusy}
+                onClick={() => void moveActive('shortlisted')}
+              >
                 Shortlisted <kbd>T</kbd>
               </button>
             )}
             {bucket !== 'posting' && (
-              <button type="button" className="btn btn--posting" onClick={() => void moveActive('posting')}>
+              <button
+                type="button"
+                className="btn btn--posting"
+                disabled={moveBusy}
+                onClick={() => void moveActive('posting')}
+              >
                 Posting <kbd>P</kbd>
               </button>
             )}
             {bucket !== 'root' && (
-              <button type="button" className="btn btn--neutral" onClick={() => void moveActive('root')}>
+              <button
+                type="button"
+                className="btn btn--neutral"
+                disabled={moveBusy}
+                onClick={() => void moveActive('root')}
+              >
                 Unclassified <kbd>U</kbd>
               </button>
             )}
@@ -371,39 +418,71 @@ export default function CompareMode({ photos, bucket, onExit, onToast, onMoved }
                 )}
               </div>
               <p className="filename">
-                {bucketLabel(bucket)} — {active + 1} / {photos.length} · {zoomedPhoto.name}
+                {bucketLabel(bucket)} — {active + 1} / {photos.length}
+                {zoomedPhoto.taken_at ? ` · ${zoomedPhoto.taken_at}` : ''}
+                {` · ${zoomedPhoto.name}`}
                 <span className="cull-nav-hint"> · ← → browse{moveHint}</span>
               </p>
               <div className="actions">
                 {canMove && (
                   <>
                     {bucket !== 'disliked' && (
-                      <button type="button" className="btn btn--dislike" onClick={() => void moveActive('disliked')}>
+                      <button
+                        type="button"
+                        className="btn btn--dislike"
+                        disabled={moveBusy}
+                        onClick={() => void moveActive('disliked')}
+                      >
                         Disliked <kbd>D</kbd>
                       </button>
                     )}
                     {bucket !== 'sharing' && (
-                      <button type="button" className="btn btn--sharing" onClick={() => void moveActive('sharing')}>
+                      <button
+                        type="button"
+                        className="btn btn--sharing"
+                        disabled={moveBusy}
+                        onClick={() => void moveActive('sharing')}
+                      >
                         Sharing <kbd>S</kbd>
                       </button>
                     )}
                     {bucket !== 'liked' && (
-                      <button type="button" className="btn btn--like" onClick={() => void moveActive('liked')}>
+                      <button
+                        type="button"
+                        className="btn btn--like"
+                        disabled={moveBusy}
+                        onClick={() => void moveActive('liked')}
+                      >
                         Liked <kbd>L</kbd>
                       </button>
                     )}
                     {bucket !== 'shortlisted' && (
-                      <button type="button" className="btn btn--shortlisted" onClick={() => void moveActive('shortlisted')}>
+                      <button
+                        type="button"
+                        className="btn btn--shortlisted"
+                        disabled={moveBusy}
+                        onClick={() => void moveActive('shortlisted')}
+                      >
                         Shortlisted <kbd>T</kbd>
                       </button>
                     )}
                     {bucket !== 'posting' && (
-                      <button type="button" className="btn btn--posting" onClick={() => void moveActive('posting')}>
+                      <button
+                        type="button"
+                        className="btn btn--posting"
+                        disabled={moveBusy}
+                        onClick={() => void moveActive('posting')}
+                      >
                         Posting <kbd>P</kbd>
                       </button>
                     )}
                     {bucket !== 'root' && (
-                      <button type="button" className="btn btn--neutral" onClick={() => void moveActive('root')}>
+                      <button
+                        type="button"
+                        className="btn btn--neutral"
+                        disabled={moveBusy}
+                        onClick={() => void moveActive('root')}
+                      >
                         Unclassified <kbd>U</kbd>
                       </button>
                     )}
