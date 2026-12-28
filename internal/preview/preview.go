@@ -46,6 +46,11 @@ func JPEGFor(root, srcPath string) (string, error) {
 // Safe for existence checks during warmup inspection.
 func cachePath(root, srcPath string, size Size) (dest, key string, err error) {
 	_, suffix := sizeParams(size)
+	// Posted edits can share the original's basename, size and modification time.
+	// Keep their cache separate while preserving reuse for classification moves.
+	if filepath.Dir(srcPath) == filepath.Join(root, "posted") {
+		suffix = "posted-" + suffix
+	}
 	key, err = cacheKey(srcPath, suffix)
 	if err != nil {
 		return "", "", err

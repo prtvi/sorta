@@ -1,3 +1,4 @@
+import { libraryBuckets, MoveButtons, moveKeys } from './MoveButtons'
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
@@ -36,7 +37,8 @@ import { formatDirSize } from './format'
 import { useKeyboard } from './hooks/useKeyboard'
 import { packJustifiedRows } from './justifiedLayout'
 import { deviceLayout, groupByDevice } from './deviceGroups'
-import { PostedTick, PostingFilters, PostingProgress, type PostingFilter, type PostingStatus } from './PostingStatus'
+import { PostedTick, PostingFilters, type PostingFilter, type PostingStatus } from './PostingStatus'
+import EditComparison from './EditComparison'
 import PreviewImg from './PreviewImg'
 import { areDirectoryPreviewsReady } from './previewWarm'
 import ZoomableImage from './ZoomableImage'
@@ -59,15 +61,6 @@ type Props = {
   onToggleFullscreen: () => void
 }
 
-const LIBRARY_BUCKETS: Bucket[] = [
-  'root',
-  'liked',
-  'shortlisted',
-  'posting',
-  'sharing',
-  'disliked',
-  'posted',
-]
 const EXPORTABLE_BUCKETS: Bucket[] = ['liked', 'shortlisted', 'posting', 'sharing']
 const EXPORT_BATCH_SIZE = 30
 const EXPORT_MAX_BYTES = 15 * 1024 * 1024
@@ -159,7 +152,7 @@ export default function LibraryView({
   onToggleFullscreen,
 }: Props) {
   const [bucket, setBucket] = useState<Bucket>(
-    LIBRARY_BUCKETS.includes(initialBucket) ? initialBucket : 'root',
+    libraryBuckets.includes(initialBucket) ? initialBucket : 'root',
   )
   const [photos, setPhotos] = useState<Photo[]>([])
   const [bursts, setBursts] = useState<BurstGroup[]>([])
@@ -177,6 +170,7 @@ export default function LibraryView({
   const [focused, setFocused] = useState(0)
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set())
   const [selected, setSelected] = useState<Set<string>>(new Set())
+  const [editPair, setEditPair] = useState<{ original: string; edited: string } | null>(null)
   const [viewer, setViewer] = useState<Photo | null>(null)
   const [showExif, setShowExif] = useState(false)
   const [exif, setExif] = useState<ExifMetadata | null>(null)
@@ -396,7 +390,7 @@ export default function LibraryView({
     if (!active) return
     if (jumpToken === 0 || seenJump.current === jumpToken) return
     seenJump.current = jumpToken
-    if (!LIBRARY_BUCKETS.includes(initialBucket)) return
+    if (!libraryBuckets.includes(initialBucket)) return
     void loadBucket(initialBucket, initialPhoto || undefined)
   }, [active, jumpToken, initialBucket, initialPhoto, loadBucket])
 
@@ -504,7 +498,7 @@ export default function LibraryView({
     const hits: SearchHit[] = []
     try {
       await Promise.all(
-        LIBRARY_BUCKETS.map(async (b) => {
+        libraryBuckets.map(async (b) => {
           let data = cacheRef.current.get(b)
           if (!data) {
             data = await fetchLibrary(b)
@@ -517,7 +511,7 @@ export default function LibraryView({
       )
       hits.sort((a, b) => {
         if (a.bucket !== b.bucket) {
-          return LIBRARY_BUCKETS.indexOf(a.bucket) - LIBRARY_BUCKETS.indexOf(b.bucket)
+          return libraryBuckets.indexOf(a.bucket) - libraryBuckets.indexOf(b.bucket)
         }
         return a.photo.name.localeCompare(b.photo.name)
       })
@@ -1252,7 +1246,7 @@ export default function LibraryView({
 
   useKeyboard(
     (e) => {
-      if (!activeRef.current) return
+      if (!activeRef.current || editPair) return
       if (detecting) return
       if (confirm) {
         if (e.key === 'Escape') {
@@ -1408,7 +1402,7 @@ export default function LibraryView({
         setSelected(new Set(visiblePhotos.map((p) => p.name)))
       }
     },
-    [visiblePhotos, visibleBursts, focused, viewer, confirm, toolsOpen, exportOpen, exporting, resetOpen, busy, detecting, bucket, searchOpen, closeSearch, requestMove, runUndo, onToggleFullscreen, revealInFinder, toggleStar, navigateViewer],
+    [visiblePhotos, visibleBursts, focused, viewer, editPair, confirm, toolsOpen, exportOpen, exporting, resetOpen, busy, detecting, bucket, searchOpen, closeSearch, requestMove, runUndo, onToggleFullscreen, revealInFinder, toggleStar, navigateViewer],
   )
 
   const onDragStart = (e: React.DragEvent, name: string) => {
@@ -1450,7 +1444,7 @@ export default function LibraryView({
     <div className={`library${fullscreen ? ' library--fs' : ''}`}>
       <section className="library-main">
         <div className="category-cards">
-          {LIBRARY_BUCKETS.map((b) => (
+          {libraryBuckets.map((b) => (
             <button
               key={b}
               type="button"
@@ -1474,16 +1468,10 @@ export default function LibraryView({
               <span className="category-card-count">
                 {b === 'posting' && posting ? posting.files.size
                   : b === 'posted' && posting ? posting.postedCount : counts[b]}
-                {b === 'posting' && posting && <PostingProgress status={posting} />}
               </span>
             </button>
           ))}
         </div>
-        {bucket === 'posting' && (
-          <PostingFilters status={posting} filter={postingFilter} onChange={changePostingFilter}
-            refreshing={checkingPosting} refresh={() => setRefreshToken(v => v + 1)}
-            disabled={busy || detecting || listLoading || searchExpanding} />
-        )}
         <div className="library-toolbar">
           <div className="library-toolbar-meta">
             <span className="muted">
@@ -1750,47 +1738,17 @@ export default function LibraryView({
           <div className="selection-bar">
             <span>{selected.size} selected</span>
             {bucketAllowsMoves(bucket) ? (
-              <>
-                {bucket !== 'disliked' && (
-                  <button type="button" className="btn btn--dislike btn--small" disabled={busy} onClick={() => requestMove('disliked')}>
-                    Disliked
-                  </button>
-                )}
-                {bucket !== 'sharing' && (
-                  <button type="button" className="btn btn--sharing btn--small" disabled={busy} onClick={() => requestMove('sharing')}>
-                    Sharing
-                  </button>
-                )}
-                {bucket !== 'liked' && (
-                  <button type="button" className="btn btn--like btn--small" disabled={busy} onClick={() => requestMove('liked')}>
-                    Liked
-                  </button>
-                )}
-                {bucket !== 'shortlisted' && (
-                  <button
-                    type="button"
-                    className="btn btn--shortlisted btn--small"
-                    disabled={busy}
-                    onClick={() => requestMove('shortlisted')}
-                  >
-                    Shortlisted
-                  </button>
-                )}
-                {bucket !== 'posting' && (
-                  <button type="button" className="btn btn--posting btn--small" disabled={busy} onClick={() => requestMove('posting')}>
-                    Posting
-                  </button>
-                )}
-                {bucket !== 'root' && (
-                  <button type="button" className="btn btn--neutral btn--small" disabled={busy} onClick={() => requestMove('root')}>
-                    Unclassified
-                  </button>
-                )}
-              </>
+              <MoveButtons from={bucket} busy={busy} onMove={requestMove} compact />
             ) : (
               <span className="muted">{POSTED_READONLY_MSG}</span>
             )}
           </div>
+        )}
+
+        {bucket === 'posting' && (
+          <PostingFilters status={posting} filter={postingFilter} onChange={changePostingFilter}
+            refreshing={checkingPosting} refresh={() => setRefreshToken(v => v + 1)}
+            disabled={busy || detecting || listLoading || searchExpanding} />
         )}
 
         {searchActive ? (
@@ -1813,23 +1771,22 @@ export default function LibraryView({
                       expanded={!collapsed.has(group.key)} onToggle={() => toggleGroup(group.key)} />
                     {!collapsed.has(group.key) && <div className="library-search-grid">
                       {group.items.map((hit) => (
-                        <button
+                        <div
                           key={`${hit.bucket}:${hit.photo.name}`}
-                          type="button"
                           className={`library-search-hit${!searchExpanded && selected.has(hit.photo.name) ? ' library-search-hit--selected' : ''}`}
-                          onClick={() => void openSearchHit(hit)}
                         >
                           <div className="library-search-hit-media">
                             <PreviewImg src={imageUrl(hit.photo.url, 'thumb')} alt={hit.photo.name} />
-                            {bucket === 'posting' && hit.bucket === 'posting' && <PostedTick filename={posting?.files.get(hit.photo.name)} />}
+                            {bucket === 'posting' && hit.bucket === 'posting' && <PostedTick original={hit.photo.name} filename={posting?.files.get(hit.photo.name)} onCompare={setEditPair} />}
                           </div>
-                          <span className="library-search-hit-name" title={hit.photo.name}>
+                          <button type="button" className="library-search-hit-name" title={hit.photo.name}
+                            onClick={() => void openSearchHit(hit)}>
                             {hit.photo.name}
-                          </span>
+                          </button>
                           {searchExpanded && (
                             <span className="library-search-hit-bucket muted">{bucketLabel(hit.bucket)}</span>
                           )}
-                        </button>
+                        </div>
                       ))}
                     </div>}
                   </section>
@@ -1934,7 +1891,7 @@ export default function LibraryView({
                                     />
                                   </label>
                                   <PreviewImg src={imageUrl(p.url, 'thumb')} alt={p.name} />
-                                  {bucket === 'posting' && <PostedTick filename={posting?.files.get(p.name)} />}
+                                  {bucket === 'posting' && <PostedTick original={p.name} filename={posting?.files.get(p.name)} onCompare={setEditPair} />}
                                   {starred.has(p.name) && (
                                     <span className="photo-star-badge" title="Starred" aria-label="Starred">
                                       ★
@@ -2003,7 +1960,7 @@ export default function LibraryView({
                                     alt={p.name}
                                     onLoad={(e) => noteThumbAspect(p.name, e.currentTarget)}
                                   />
-                                  {bucket === 'posting' && <PostedTick filename={posting?.files.get(p.name)} />}
+                                  {bucket === 'posting' && <PostedTick original={p.name} filename={posting?.files.get(p.name)} onCompare={setEditPair} />}
                                   {starred.has(p.name) && (
                                     <span className="photo-star-badge" title="Starred" aria-label="Starred">
                                       ★
@@ -2024,6 +1981,10 @@ export default function LibraryView({
           </div>
         )}
       </section>
+
+      {editPair && (
+        <EditComparison {...editPair} onClose={() => setEditPair(null)} />
+      )}
 
       {detecting &&
         createPortal(
@@ -2110,74 +2071,13 @@ export default function LibraryView({
                 {` · ${viewer.name}`}
                 <span className="cull-nav-hint">
                   {bucketAllowsMoves(bucket)
-                    ? ` · ← → browse · D S L T P${bucket !== 'root' ? ' U' : ''} decide`
+                    ? ` · ← → browse · ${moveKeys(bucket)} decide`
                     : ' · ← → browse'}
                 </span>
               </p>
               <div className="actions">
                 {bucketAllowsMoves(bucket) && (
-                  <>
-                    {bucket !== 'disliked' && (
-                      <button
-                        type="button"
-                        className="btn btn--dislike"
-                        disabled={busy}
-                        onClick={() => requestMove('disliked')}
-                      >
-                        Disliked <kbd>D</kbd>
-                      </button>
-                    )}
-                    {bucket !== 'sharing' && (
-                      <button
-                        type="button"
-                        className="btn btn--sharing"
-                        disabled={busy}
-                        onClick={() => requestMove('sharing')}
-                      >
-                        Sharing <kbd>S</kbd>
-                      </button>
-                    )}
-                    {bucket !== 'liked' && (
-                      <button
-                        type="button"
-                        className="btn btn--like"
-                        disabled={busy}
-                        onClick={() => requestMove('liked')}
-                      >
-                        Liked <kbd>L</kbd>
-                      </button>
-                    )}
-                    {bucket !== 'shortlisted' && (
-                      <button
-                        type="button"
-                        className="btn btn--shortlisted"
-                        disabled={busy}
-                        onClick={() => requestMove('shortlisted')}
-                      >
-                        Shortlisted <kbd>T</kbd>
-                      </button>
-                    )}
-                    {bucket !== 'posting' && (
-                      <button
-                        type="button"
-                        className="btn btn--posting"
-                        disabled={busy}
-                        onClick={() => requestMove('posting')}
-                      >
-                        Posting <kbd>P</kbd>
-                      </button>
-                    )}
-                    {bucket !== 'root' && (
-                      <button
-                        type="button"
-                        className="btn btn--neutral"
-                        disabled={busy}
-                        onClick={() => requestMove('root')}
-                      >
-                        Unclassified <kbd>U</kbd>
-                      </button>
-                    )}
-                  </>
+                  <MoveButtons from={bucket} busy={busy} onMove={requestMove} />
                 )}
                 <button
                   type="button"

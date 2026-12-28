@@ -31,12 +31,12 @@ Use **Cull** for a first pass through Unclassified. Browse with `←` and `→`,
 
 | Key | Destination | Folder |
 | --- | --- | --- |
+| `U` | Unclassified, from Library or Compare | Top level of the active folder |
+| `L` | Liked | `liked/` |
 | `D` | Disliked | `disliked/` |
 | `S` | Sharing | `sharing/` |
-| `L` | Liked | `liked/` |
 | `T` | Shortlisted | `shortlisted/` |
 | `P` | Posting | `posting/` |
-| `U` | Unclassified, from Library or Compare | Top level of the active folder |
 
 A matching Sony `.ARW` file moves with its photo. **Posted** is a separate archive managed in your file manager. Sorta can display photos in `posted/` but doesn't move them into or out of it.
 
@@ -67,7 +67,7 @@ To move photos, click a destination in the selection bar or drag the selection o
 
 ### Track edits in Posting
 
-Keep originals in `posting/` and save finished edits in `posted/`. The **Posting** card shows how many originals still need edits. Open it to switch between **All**, **Pending**, and **Posted**. A green tick at the bottom right of a thumbnail means Sorta found an edit. Hover over the tick to see its filename.
+Keep originals in `posting/` and save finished edits in `posted/`. Open **Posting** to see the pending count, progress bar, and percentage posted just above the camera groups. Switch between **All**, **Pending**, and **Posted**. A green tick at the bottom right of a thumbnail means Sorta found an edit. Hover over the tick to see its filename. Click the tick to compare the original on the left with the posted edit on the right. Double-click either photo to zoom, then drag to pan. Press `Esc` or click **Close** to return to your selection.
 
 Sorta compares supported image filenames, ignoring capitalization and the final extension. For example, `DSC001.JPG` matches `dsc001.png` but not `DSC001-Edit.jpg`. Multiple edits of one original count once. The separate **Posted** category shows every image in the archive.
 

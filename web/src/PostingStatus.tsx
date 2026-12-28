@@ -3,28 +3,39 @@ import type { fetchPostingStatus } from './api'
 export type PostingStatus = Awaited<ReturnType<typeof fetchPostingStatus>>
 export type PostingFilter = 'all' | 'pending' | 'posted'
 
-export function PostedTick({ filename }: { filename?: string }) {
+export function PostedTick({ original, filename, onCompare }: {
+  original: string
+  filename?: string
+  onCompare: (pair: { original: string; edited: string }) => void
+}) {
   if (!filename) return null
   return (
-    <span className="posted-tick" role="img" aria-label={`Posted as ${filename}`} title={`Posted as ${filename}`}>
+    <button type="button" className="posted-tick" title={`Compare with Posted · ${filename}`}
+      aria-label={`Compare ${original} with posted edit ${filename}`}
+      onKeyDown={e => {
+        if (e.key === 'Enter' || e.key === ' ') e.stopPropagation()
+      }}
+      onClick={e => {
+        e.stopPropagation()
+        onCompare({ original, edited: filename })
+      }}>
       <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
         <path d="m3 8 3 3 7-7" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round" strokeLinejoin="round" />
       </svg>
-    </span>
+    </button>
   )
 }
 
-export function PostingProgress({ status }: { status: PostingStatus }) {
+function PostingProgress({ status }: { status: PostingStatus }) {
   if (!status.files.size) return null
+  const percent = 100 * status.posted / status.files.size
   return (
-    <>
-      <span className={status.pending ? 'posting-pending' : 'posting-complete'}>
-        {status.pending ? `${status.pending} pending` : 'All posted'}
-      </span>
+    <span className="posting-meter">
+      <span>{Math.floor(percent)}% posted</span>
       <span className="posting-progress" aria-hidden="true">
-        <span style={{ width: `${100 * status.posted / status.files.size}%` }} />
+        <span style={{ width: `${percent}%` }} />
       </span>
-    </>
+    </span>
   )
 }
 
@@ -56,8 +67,7 @@ export function PostingFilters({ status, filter, onChange, refreshing, refresh, 
         </svg>
       </button>
       <span className="posting-summary" role="status">
-        {refreshing ? 'Checking…' : !status ? 'Status unavailable' : status.files.size > 0
-          ? `${Math.floor(100 * status.posted / status.files.size)}% posted` : ''}
+        {refreshing ? 'Checking…' : !status ? 'Status unavailable' : <PostingProgress status={status} />}
       </span>
     </div>
   )

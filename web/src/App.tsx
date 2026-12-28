@@ -1,6 +1,8 @@
+import { decisions, moveKeys } from './MoveButtons'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
+  bucketLabel,
   cancelPreviewWarmup,
   classifyPhoto,
   chooseConfigFolder,
@@ -613,13 +615,9 @@ export default function App() {
   const root = config?.root ?? ''
   const folderName = root.split(root.startsWith('/') ? '/' : '\\').pop() || root
 
-  const cullSections: { bucket: Bucket; label: string; count: number }[] = [
-    { bucket: 'liked', label: 'Liked', count: stats.liked },
-    { bucket: 'shortlisted', label: 'Shortlisted', count: stats.shortlisted },
-    { bucket: 'posting', label: 'Posting', count: stats.posting },
-    { bucket: 'sharing', label: 'Sharing', count: stats.sharing },
-    { bucket: 'disliked', label: 'Disliked', count: stats.disliked },
-  ]
+  const cullSections = decisions.map(({ bucket, key, style }) => ({
+    bucket, key, style, label: bucketLabel(bucket), count: stats[bucket],
+  }))
 
   return (
     <div className={`app${fullscreen ? ' app--fullscreen' : ''}`}>
@@ -842,7 +840,7 @@ export default function App() {
                   Unclassified — {currentIndex + 1} / {photos.length}
                   {current.taken_at ? ` · ${current.taken_at}` : ''}
                   {` · ${current.name}`}
-                  <span className="cull-nav-hint"> · ← → browse · D S L T P decide</span>
+                  <span className="cull-nav-hint"> · ← → browse · {moveKeys('root')} decide</span>
                 </p>
               </>
             )}
@@ -853,71 +851,18 @@ export default function App() {
               <div className="footer-bar">
                 {status === 'ready' && (
                   <div className="actions">
-                    <button
-                      type="button"
-                      className="btn btn--dislike btn--with-count"
-                      disabled={busy}
-                      onClick={() => void runAction('disliked')}
-                    >
-                      <span className="btn-main">
-                        Disliked <kbd>D</kbd>
-                      </span>
-                      <span className={`btn-count${stats.disliked === 0 ? ' btn-count--zero' : ''}`}>
-                        {stats.disliked}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn--sharing btn--with-count"
-                      disabled={busy}
-                      onClick={() => void runAction('sharing')}
-                    >
-                      <span className="btn-main">
-                        Sharing <kbd>S</kbd>
-                      </span>
-                      <span className={`btn-count${stats.sharing === 0 ? ' btn-count--zero' : ''}`}>
-                        {stats.sharing}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn--like btn--with-count"
-                      disabled={busy}
-                      onClick={() => void runAction('liked')}
-                    >
-                      <span className="btn-main">
-                        Liked <kbd>L</kbd>
-                      </span>
-                      <span className={`btn-count${stats.liked === 0 ? ' btn-count--zero' : ''}`}>
-                        {stats.liked}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn--shortlisted btn--with-count"
-                      disabled={busy}
-                      onClick={() => void runAction('shortlisted')}
-                    >
-                      <span className="btn-main">
-                        Shortlisted <kbd>T</kbd>
-                      </span>
-                      <span className={`btn-count${stats.shortlisted === 0 ? ' btn-count--zero' : ''}`}>
-                        {stats.shortlisted}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn--posting btn--with-count"
-                      disabled={busy}
-                      onClick={() => void runAction('posting')}
-                    >
-                      <span className="btn-main">
-                        Posting <kbd>P</kbd>
-                      </span>
-                      <span className={`btn-count${stats.posting === 0 ? ' btn-count--zero' : ''}`}>
-                        {stats.posting}
-                      </span>
-                    </button>
+                    {cullSections.map(({ bucket, key, style, label, count }) => (
+                      <button
+                        key={bucket}
+                        type="button"
+                        className={`btn btn--${style} btn--with-count`}
+                        disabled={busy}
+                        onClick={() => void runAction(bucket)}
+                      >
+                        <span className="btn-main">{label} <kbd>{key}</kbd></span>
+                        <span className={`btn-count${count === 0 ? ' btn-count--zero' : ''}`}>{count}</span>
+                      </button>
+                    ))}
                     <button type="button" className="btn btn--neutral" disabled={busy} onClick={() => void runUndo()}>
                       Undo <kbd>⌫</kbd>
                     </button>

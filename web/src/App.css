@@ -957,6 +957,8 @@ kbd {
 }
 
 .library-search-hit {
+  position: relative;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 0.35rem;
@@ -995,6 +997,9 @@ kbd {
 }
 
 .library-search-hit-name {
+  border: 0;
+  background: transparent;
+  text-align: left;
   font-family: var(--mono);
   font-size: 0.72rem;
   line-height: 1.25;
@@ -1003,6 +1008,13 @@ kbd {
   text-overflow: ellipsis;
   white-space: nowrap;
   padding: 0 0.1rem;
+}
+
+/* Make the whole hit open the viewer, leaving the comparison button independent. */
+.library-search-hit-name::after {
+  content: '';
+  position: absolute;
+  inset: 0;
 }
 
 .library-search-hit-bucket {
@@ -2238,26 +2250,22 @@ body.sorta-css-fullscreen .app {
   background: var(--bg-elevated);
 }
 
-.category-card--posting {
-  position: relative;
-  overflow: hidden;
+.posting-summary {
+  margin-left: auto;
+  white-space: nowrap;
 }
 
-.posting-pending,
-.posting-complete {
-  margin-left: 0.55rem;
-  color: var(--sharing);
-  font: 500 0.72rem var(--font);
-}
-
-.posting-complete {
-  color: var(--like);
+.posting-meter {
+  display: grid;
+  gap: 0.25rem;
+  min-width: clamp(4rem, 10vw, 9rem);
+  text-align: right;
 }
 
 .posting-progress {
-  position: absolute;
-  inset: auto 0 0;
-  height: 3px;
+  height: 4px;
+  border-radius: 2px;
+  overflow: hidden;
   background: #ffffff12;
 }
 
@@ -2320,6 +2328,8 @@ body.sorta-css-fullscreen .app {
 }
 
 .posted-tick {
+  border: 1px solid currentColor;
+  padding: 0;
   position: absolute;
   right: 0.4rem;
   bottom: 0.4rem;
@@ -2328,12 +2338,112 @@ body.sorta-css-fullscreen .app {
   width: 1.25rem;
   height: 1.25rem;
   border-radius: 50%;
-  color: #062719;
-  background: #53e5a7;
-  box-shadow: 0 0 0 1px #0006, 0 1px 4px #0009;
+  color: var(--like);
+  background: transparent;
+  filter: drop-shadow(0 1px 1px #0009);
   z-index: 2;
 }
 
 .photo-tile--justified .posted-tick ~ .photo-tile-name {
   padding-right: 2.1rem;
+}
+
+.posted-tick:hover {
+  color: #82f5c8;
+}
+
+.posted-tick:focus-visible {
+  outline: 2px solid white;
+  outline-offset: 2px;
+}
+
+.edit-comparison {
+  width: 96vw;
+  height: 94dvh;
+  max-width: 96vw;
+  max-height: 94dvh;
+  margin: auto;
+  padding: clamp(0.5rem, 1.4vw, 1.5rem);
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 0.65rem;
+}
+
+.edit-comparison::backdrop {
+  background: #000d;
+}
+
+.edit-comparison[open] {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.edit-comparison header,
+.edit-pane figcaption {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.edit-comparison h2 {
+  margin: 0;
+  font-size: 1.1rem;
+}
+
+.edit-pair {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: clamp(0.4rem, 1vw, 1rem);
+}
+
+.edit-pane {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: #050505;
+  border: 1px solid var(--border);
+  border-radius: 0.45rem;
+  overflow: hidden;
+}
+
+.edit-pane figcaption {
+  padding: 0.65rem;
+  background: var(--bg-elevated);
+  font-size: 0.85rem;
+  flex-wrap: wrap;
+}
+
+.edit-pane:last-child strong {
+  color: var(--like);
+}
+
+.edit-pane figcaption span {
+  font: 0.76rem var(--mono);
+  color: var(--muted);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.edit-pane .zoomable {
+  flex: 1;
+  min-height: 0;
+}
+
+.edit-pane img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.edit-pane p {
+  margin: auto;
+  padding: 1rem;
+  color: var(--muted);
 }

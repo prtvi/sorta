@@ -11,6 +11,7 @@ type Props = {
   imgClassName?: string
   /** Change this to reset zoom (defaults to src). */
   resetKey?: string
+  onLoadError?: () => void
 }
 
 type Point = { x: number; y: number }
@@ -23,7 +24,7 @@ function clamp(n: number, min: number, max: number) {
  * Fit-contain image with wheel / trackpad-pinch zoom and drag-to-pan when zoomed.
  * macOS pinch arrives as wheel events with ctrlKey; Safari also sends gesture* events.
  */
-export default function ZoomableImage({ src, alt, className, imgClassName, resetKey }: Props) {
+export default function ZoomableImage({ src, alt, className, imgClassName, resetKey, onLoadError }: Props) {
   const containerRef = useRef<HTMLDivElement>(null)
   const scaleRef = useRef(1)
   const panRef = useRef<Point>({ x: 0, y: 0 })
@@ -184,7 +185,7 @@ export default function ZoomableImage({ src, alt, className, imgClassName, reset
         draggable={false}
         style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${scale})` }}
         onError={() => {
-          if (loadTries >= 2) return
+          if (loadTries >= 2) return onLoadError?.()
           const next = loadTries + 1
           setLoadTries(next)
           const sep = src.includes('?') ? '&' : '?'

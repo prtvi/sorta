@@ -1,3 +1,4 @@
+import { MoveButtons, moveKeys } from './MoveButtons'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
@@ -258,7 +259,7 @@ export default function CompareMode({ photos, bucket, onExit, onToast, onMoved }
     ],
   )
 
-  const moveHint = canMove ? ` · D S L T P${bucket !== 'root' ? ' U' : ''} decide` : ''
+  const moveHint = canMove ? ` · ${moveKeys(bucket)} decide` : ''
 
   return (
     <div className="compare-mode">
@@ -285,68 +286,7 @@ export default function CompareMode({ photos, bucket, onExit, onToast, onMoved }
       </div>
       <div className="actions">
         {canMove ? (
-          <>
-            {bucket !== 'disliked' && (
-              <button
-                type="button"
-                className="btn btn--dislike"
-                disabled={moveBusy}
-                onClick={() => void moveActive('disliked')}
-              >
-                Disliked <kbd>D</kbd>
-              </button>
-            )}
-            {bucket !== 'sharing' && (
-              <button
-                type="button"
-                className="btn btn--sharing"
-                disabled={moveBusy}
-                onClick={() => void moveActive('sharing')}
-              >
-                Sharing <kbd>S</kbd>
-              </button>
-            )}
-            {bucket !== 'liked' && (
-              <button
-                type="button"
-                className="btn btn--like"
-                disabled={moveBusy}
-                onClick={() => void moveActive('liked')}
-              >
-                Liked <kbd>L</kbd>
-              </button>
-            )}
-            {bucket !== 'shortlisted' && (
-              <button
-                type="button"
-                className="btn btn--shortlisted"
-                disabled={moveBusy}
-                onClick={() => void moveActive('shortlisted')}
-              >
-                Shortlisted <kbd>T</kbd>
-              </button>
-            )}
-            {bucket !== 'posting' && (
-              <button
-                type="button"
-                className="btn btn--posting"
-                disabled={moveBusy}
-                onClick={() => void moveActive('posting')}
-              >
-                Posting <kbd>P</kbd>
-              </button>
-            )}
-            {bucket !== 'root' && (
-              <button
-                type="button"
-                className="btn btn--neutral"
-                disabled={moveBusy}
-                onClick={() => void moveActive('root')}
-              >
-                Unclassified <kbd>U</kbd>
-              </button>
-            )}
-          </>
+          <MoveButtons from={bucket} busy={moveBusy} onMove={moveActive} />
         ) : (
           <span className="muted">{POSTED_READONLY_MSG}</span>
         )}
@@ -425,68 +365,7 @@ export default function CompareMode({ photos, bucket, onExit, onToast, onMoved }
               </p>
               <div className="actions">
                 {canMove && (
-                  <>
-                    {bucket !== 'disliked' && (
-                      <button
-                        type="button"
-                        className="btn btn--dislike"
-                        disabled={moveBusy}
-                        onClick={() => void moveActive('disliked')}
-                      >
-                        Disliked <kbd>D</kbd>
-                      </button>
-                    )}
-                    {bucket !== 'sharing' && (
-                      <button
-                        type="button"
-                        className="btn btn--sharing"
-                        disabled={moveBusy}
-                        onClick={() => void moveActive('sharing')}
-                      >
-                        Sharing <kbd>S</kbd>
-                      </button>
-                    )}
-                    {bucket !== 'liked' && (
-                      <button
-                        type="button"
-                        className="btn btn--like"
-                        disabled={moveBusy}
-                        onClick={() => void moveActive('liked')}
-                      >
-                        Liked <kbd>L</kbd>
-                      </button>
-                    )}
-                    {bucket !== 'shortlisted' && (
-                      <button
-                        type="button"
-                        className="btn btn--shortlisted"
-                        disabled={moveBusy}
-                        onClick={() => void moveActive('shortlisted')}
-                      >
-                        Shortlisted <kbd>T</kbd>
-                      </button>
-                    )}
-                    {bucket !== 'posting' && (
-                      <button
-                        type="button"
-                        className="btn btn--posting"
-                        disabled={moveBusy}
-                        onClick={() => void moveActive('posting')}
-                      >
-                        Posting <kbd>P</kbd>
-                      </button>
-                    )}
-                    {bucket !== 'root' && (
-                      <button
-                        type="button"
-                        className="btn btn--neutral"
-                        disabled={moveBusy}
-                        onClick={() => void moveActive('root')}
-                      >
-                        Unclassified <kbd>U</kbd>
-                      </button>
-                    )}
-                  </>
+                  <MoveButtons from={bucket} busy={moveBusy} onMove={moveActive} />
                 )}
                 <button
                   type="button"
