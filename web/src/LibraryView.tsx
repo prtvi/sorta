@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
   bucketAllowsMoves,
@@ -10,6 +10,7 @@ import {
   fetchExif,
   fetchFavorites,
   fetchLibrary,
+  fetchPostingStatus,
   fetchStats,
   imageUrl,
   movePhoto,
@@ -35,6 +36,7 @@ import { formatDirSize } from './format'
 import { useKeyboard } from './hooks/useKeyboard'
 import { packJustifiedRows } from './justifiedLayout'
 import { deviceLayout, groupByDevice } from './deviceGroups'
+import { PostedTick, PostingFilters, PostingProgress, type PostingFilter, type PostingStatus } from './PostingStatus'
 import PreviewImg from './PreviewImg'
 import { areDirectoryPreviewsReady } from './previewWarm'
 import ZoomableImage from './ZoomableImage'
@@ -181,6 +183,10 @@ export default function LibraryView({
   const [starred, setStarred] = useState<Set<string>>(() => new Set())
   const [starBusy, setStarBusy] = useState(false)
   const [starredOnly, setStarredOnly] = useState(false)
+  const [posting, setPosting] = useState<PostingStatus | null>(null)
+  const [postingFilter, setPostingFilter] = useState<PostingFilter>('all')
+  const [checkingPosting, setCheckingPosting] = useState(false)
+  const [refreshToken, setRefreshToken] = useState(0)
   const [showNames, setShowNames] = useState(false)
   const [busy, setBusy] = useState(false)
   const busyRef = useRef(false)
@@ -212,6 +218,13 @@ export default function LibraryView({
   const justifiedRef = useRef<HTMLDivElement | null>(null)
   const [aspectRatios, setAspectRatios] = useState<Map<string, number>>(() => new Map())
   const [containerWidth, setContainerWidth] = useState(0)
+
+  const statusFiltered = bucket === 'posting' && postingFilter !== 'all'
+  const matchesStatus = useCallback((name: string) => {
+    if (!statusFiltered) return true
+    const match = posting?.files.get(name)
+    return match !== undefined && (postingFilter === 'posted' ? !!match : !match)
+  }, [statusFiltered, postingFilter, posting])
 
   const applyCountsFromStats = useCallback(
     (fs: Stats) => {
@@ -251,10 +264,13 @@ export default function LibraryView({
           setCollapsed(next)
         }
       }
-      const { visiblePhotos: list } = deviceLayout(
-        starredOnly && b === bucket ? data.photos.filter(p => starred.has(p.name)) : data.photos,
-        data.bursts ?? [], folded,
-      )
+      // Undo can restore a photo outside the current status filter.
+      const reveal = focusName !== undefined && statusFiltered && !matchesStatus(focusName)
+      if (reveal) setPostingFilter('all')
+      const filtered = b === bucket && (starredOnly || statusFiltered)
+        ? data.photos.filter(p => (!starredOnly || starred.has(p.name)) && (reveal || matchesStatus(p.name)))
+        : data.photos
+      const { visiblePhotos: list } = deviceLayout(filtered, data.bursts ?? [], folded)
       let idx = 0
       if (focusName) {
         const i = list.findIndex((p) => p.name === focusName)
@@ -264,7 +280,7 @@ export default function LibraryView({
       if (list[idx]) onSession(b, list[idx].name)
       if (data.stats) applyCountsFromStats(data.stats)
     },
-    [onSession, applyCountsFromStats, starredOnly, starred, bucket, collapsed],
+    [onSession, applyCountsFromStats, starredOnly, starred, bucket, collapsed, statusFiltered, matchesStatus],
   )
 
   const invalidateCache = useCallback((...buckets: Bucket[]) => {
@@ -419,14 +435,18 @@ export default function LibraryView({
     [starred, starredOnly, starBusy, onToast],
   )
 
+  const statusPhotos = useMemo(
+    () => statusFiltered ? photos.filter(p => matchesStatus(p.name)) : photos,
+    [photos, statusFiltered, matchesStatus],
+  )
   const { sections, visibleBursts, visiblePhotos } = useMemo(
-    () => deviceLayout(starredOnly ? photos.filter(p => starred.has(p.name)) : photos, bursts, collapsed),
-    [photos, bursts, starredOnly, starred, collapsed],
+    () => deviceLayout(starredOnly ? statusPhotos.filter(p => starred.has(p.name)) : statusPhotos, bursts, collapsed),
+    [statusPhotos, bursts, starredOnly, starred, collapsed],
   )
 
   const starredInBucket = useMemo(
-    () => photos.reduce((n, p) => n + (starred.has(p.name) ? 1 : 0), 0),
-    [photos, starred],
+    () => statusPhotos.reduce((n, p) => n + (starred.has(p.name) ? 1 : 0), 0),
+    [statusPhotos, starred],
   )
 
   const searchTrimmed = searchQuery.trim()
@@ -434,16 +454,18 @@ export default function LibraryView({
 
   const localSearchHits = useMemo((): SearchHit[] => {
     if (!searchTrimmed) return []
-    return photos
+    return statusPhotos
       .filter((p) => matchPhotoName(p.name, searchTrimmed))
       .map((photo) => ({ photo, bucket }))
-  }, [photos, searchTrimmed, bucket])
+  }, [statusPhotos, searchTrimmed, bucket])
 
   const searchHits = searchExpanded ? searchAllHits : localSearchHits
   const searchGroups = useMemo(() => {
-    const hits = searchHits ?? []
-    return groupByDevice(starredOnly ? hits.filter(h => starred.has(h.photo.name)) : hits, h => h.photo)
-  }, [searchHits, starredOnly, starred])
+    const hits = (searchHits ?? []).filter(({ photo, bucket: source }) =>
+      (!starredOnly || starred.has(photo.name)) && (source !== 'posting' || matchesStatus(photo.name)),
+    )
+    return groupByDevice(hits, h => h.photo)
+  }, [searchHits, starredOnly, starred, matchesStatus])
   const displaySearchHits = useMemo(() => searchGroups.flatMap(group => group.items), [searchGroups])
   const selectAllPhotos = useMemo(
     () => searchActive ? searchGroups.flatMap(g => collapsed.has(g.key) ? [] : g.items.map(hit => hit.photo)) : visiblePhotos,
@@ -527,6 +549,7 @@ export default function LibraryView({
     setSearchExpanded(false)
     setSearchAllHits(null)
     setSearchExpanding(false)
+    setPostingFilter('all')
     setStarredOnly(false)
     setCollapsed(new Set())
     lastClickRef.current = -1
@@ -547,6 +570,68 @@ export default function LibraryView({
   }, [searchActive, searchQuery, searchExpanded])
 
   const pendingFocusName = useRef<string | null>(null)
+  const changePostingFilter = (next: PostingFilter) => {
+    if (postingFilter === next) return
+    pendingFocusName.current = visiblePhotos[focused]?.name ?? null
+    lastClickRef.current = -1
+    setSelected(new Set())
+    setSearchExpanded(false)
+    setSearchAllHits(null)
+    setPostingFilter(next)
+  }
+
+  // Read current UI state when the scan finishes without rescanning on every click.
+  const applyPostingStatus = useEffectEvent((next: PostingStatus) => {
+    cacheRef.current.delete('posted')
+    const current = bucket === 'posting' ? photos : cacheRef.current.get('posting')?.photos
+    if (current && (current.length !== next.files.size || current.some(p => !next.files.has(p.name)))) {
+      cacheRef.current.delete('posting')
+      if (bucket === 'posting' && !listLoading && !busy) {
+        void loadBucket('posting', undefined, { force: true })
+      }
+    }
+    if (posting && next.postedCount === posting.postedCount && next.files.size === posting.files.size &&
+        [...next.files].every(([name, match]) => posting.files.get(name) === match)) return
+    if (statusFiltered) {
+      pendingFocusName.current = viewer?.name ?? visiblePhotos[focused]?.name ?? null
+      lastClickRef.current = -1
+      const stillVisible = (name: string) => next.files.has(name) &&
+        Boolean(next.files.get(name)) === (postingFilter === 'posted')
+      setSelected(prev => new Set([...prev].filter(stillVisible)))
+      if (viewer && !stillVisible(viewer.name)) setViewer(null)
+      if (confirm?.names.some(name => !stillVisible(name))) setConfirm(null)
+      if (!exporting && exportNames?.some(name => !stillVisible(name))) setExportOpen(false)
+    }
+    setPosting(next)
+  })
+
+  useEffect(() => {
+    if (!active) return
+    let request: AbortController | undefined
+    const refresh = async () => {
+      request?.abort()
+      request = new AbortController()
+      const { signal } = request
+      setCheckingPosting(true)
+      try {
+        const next = await fetchPostingStatus(signal)
+        if (!signal.aborted) applyPostingStatus(next)
+      } catch {
+        if (signal.aborted) return
+        setPosting(null)
+        setPostingFilter('all')
+      } finally {
+        if (!signal.aborted) setCheckingPosting(false)
+      }
+    }
+    void refresh()
+    window.addEventListener('focus', refresh)
+    return () => {
+      request?.abort()
+      window.removeEventListener('focus', refresh)
+    }
+  }, [active, bucket, counts.posting, libraryEpoch, refreshToken])
+
   const togglingGroup = useRef(false)
   const toggleGroup = (key: string) => {
     const next = new Set(collapsed)
@@ -620,7 +705,7 @@ export default function LibraryView({
   const advanceViewerAfterRemove = useCallback(
     (prev: Photo[], removed: Set<string>) => {
       const before = visiblePhotos
-      const remaining = prev.filter(p => !removed.has(p.name) && (!starredOnly || starred.has(p.name)))
+      const remaining = prev.filter(p => !removed.has(p.name) && matchesStatus(p.name) && (!starredOnly || starred.has(p.name)))
       const { visiblePhotos: next } = deviceLayout(remaining, pruneBursts(bursts, removed), collapsed)
       if (!viewer || !removed.has(viewer.name)) {
         setFocused((f) => Math.min(f, Math.max(0, next.length - 1)))
@@ -637,7 +722,7 @@ export default function LibraryView({
       setViewer(next[nextIdx])
       shownAt.current = Date.now()
     },
-    [viewer, visiblePhotos, bursts, starredOnly, starred, collapsed],
+    [viewer, visiblePhotos, bursts, starredOnly, starred, collapsed, matchesStatus],
   )
 
   const doMove = useCallback(
@@ -1386,10 +1471,19 @@ export default function LibraryView({
               onDrop={(e) => onDropBucket(e, b)}
             >
               <span className="category-card-label">{bucketLabel(b)}</span>
-              <span className="category-card-count">{counts[b]}</span>
+              <span className="category-card-count">
+                {b === 'posting' && posting ? posting.files.size
+                  : b === 'posted' && posting ? posting.postedCount : counts[b]}
+                {b === 'posting' && posting && <PostingProgress status={posting} />}
+              </span>
             </button>
           ))}
         </div>
+        {bucket === 'posting' && (
+          <PostingFilters status={posting} filter={postingFilter} onChange={changePostingFilter}
+            refreshing={checkingPosting} refresh={() => setRefreshToken(v => v + 1)}
+            disabled={busy || detecting || listLoading || searchExpanding} />
+        )}
         <div className="library-toolbar">
           <div className="library-toolbar-meta">
             <span className="muted">
@@ -1399,7 +1493,7 @@ export default function LibraryView({
                 ? counts[bucket] > 0
                   ? `${counts[bucket].toLocaleString()}…`
                   : '…'
-                : starredOnly
+                : starredOnly || statusFiltered
                   ? `${visiblePhotos.length} of ${photos.length}`
                   : photos.length}
               {dirSizeBytes !== null ? ` · ${formatDirSize(dirSizeBytes)}` : ''}
@@ -1417,7 +1511,7 @@ export default function LibraryView({
                 starredOnly
                   ? 'Show all photos'
                   : starredInBucket === 0
-                    ? 'No starred photos in this bucket'
+                    ? 'No starred photos in this view'
                     : 'Show starred only'
               }
               onClick={() => {
@@ -1580,7 +1674,7 @@ export default function LibraryView({
                           void exportBucketFileList(bucket)
                         }}
                       >
-                        {starredOnly ? 'All bucket file names' : 'File names'} (JSON) · {photos.length}
+                        {starredOnly || statusFiltered ? 'All bucket file names' : 'File names'} (JSON) · {photos.length}
                       </button>
                       <button
                         type="button"
@@ -1606,7 +1700,7 @@ export default function LibraryView({
                               openPhotoExport(null)
                             }}
                           >
-                            {starredOnly ? 'Entire bucket' : 'All photos'} · {photos.length}
+                            {starredOnly || statusFiltered ? 'Entire bucket' : 'All photos'} · {photos.length}
                           </button>
                           <button
                             type="button"
@@ -1727,6 +1821,7 @@ export default function LibraryView({
                         >
                           <div className="library-search-hit-media">
                             <PreviewImg src={imageUrl(hit.photo.url, 'thumb')} alt={hit.photo.name} />
+                            {bucket === 'posting' && hit.bucket === 'posting' && <PostedTick filename={posting?.files.get(hit.photo.name)} />}
                           </div>
                           <span className="library-search-hit-name" title={hit.photo.name}>
                             {hit.photo.name}
@@ -1742,7 +1837,7 @@ export default function LibraryView({
               </>
             ) : showExpandSearch ? (
               <div className="state library-search-empty">
-                <p>No matches in {bucketLabel(bucket)}{starredOnly ? ' with these filters' : ''}</p>
+                <p>No matches in {bucketLabel(bucket)}{starredOnly || statusFiltered ? ' with these filters' : ''}</p>
                 <p className="muted">Search other categories and Unclassified?</p>
                 <button
                   type="button"
@@ -1776,7 +1871,7 @@ export default function LibraryView({
           </div>
         ) : sections.length === 0 ? (
           <div className="state">
-            <p>No starred photos here.</p>
+            <p>{statusFiltered ? `No ${postingFilter} photos match this view.` : 'No starred photos here.'}</p>
             <p className="muted">Clear the active filters to see more photos.</p>
           </div>
         ) : (
@@ -1839,6 +1934,7 @@ export default function LibraryView({
                                     />
                                   </label>
                                   <PreviewImg src={imageUrl(p.url, 'thumb')} alt={p.name} />
+                                  {bucket === 'posting' && <PostedTick filename={posting?.files.get(p.name)} />}
                                   {starred.has(p.name) && (
                                     <span className="photo-star-badge" title="Starred" aria-label="Starred">
                                       ★
@@ -1907,6 +2003,7 @@ export default function LibraryView({
                                     alt={p.name}
                                     onLoad={(e) => noteThumbAspect(p.name, e.currentTarget)}
                                   />
+                                  {bucket === 'posting' && <PostedTick filename={posting?.files.get(p.name)} />}
                                   {starred.has(p.name) && (
                                     <span className="photo-star-badge" title="Starred" aria-label="Starred">
                                       ★

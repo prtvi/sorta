@@ -58,6 +58,7 @@ func (s *Server) photoRoutes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/photos", s.handleListPhotos)
 	mux.HandleFunc("GET /api/stats", s.handleStats)
+	mux.HandleFunc("GET /api/posting-status", s.handlePostingStatus)
 	mux.HandleFunc("GET /api/session", s.handleGetSession)
 	mux.HandleFunc("PUT /api/session", s.handlePutSession)
 	mux.HandleFunc("GET /api/favorites", s.handleGetFavorites)

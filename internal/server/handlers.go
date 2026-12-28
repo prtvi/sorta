@@ -38,6 +38,42 @@ func (s *Server) handleListPhotos(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// Recheck the directory entries on every request. Edits arrive outside Sorta,
+// so neither the library cache nor the number of files identifies a match.
+func (s *Server) handlePostingStatus(w http.ResponseWriter, r *http.Request) {
+	posting, err := s.listBucketImageNames(models.BucketPosting)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "SCAN_FAILED", "Could not read Posting")
+		return
+	}
+	posted, err := s.listBucketImageNames(models.BucketPosted)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "SCAN_FAILED", "Could not read Posted")
+		return
+	}
+
+	stem := func(name string) string {
+		return strings.ToLower(strings.TrimSuffix(name, filepath.Ext(name)))
+	}
+	byStem := make(map[string]string, len(posted))
+	for _, name := range posted {
+		key := stem(name)
+		// ListImageNames is sorted. Use one consistent filename for the tooltip.
+		if key != "" && byStem[key] == "" {
+			byStem[key] = name
+		}
+	}
+	matches := make(map[string]string, len(posting))
+	for _, name := range posting {
+		matches[name] = byStem[stem(name)] // Empty means pending.
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, struct {
+		Matches     map[string]string `json:"matches"`
+		PostedCount int               `json:"postedCount"`
+	}{matches, len(posted)})
+}
+
 func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	stats, err := s.Store.CollectStats()
 	if err != nil {

@@ -638,3 +638,45 @@ func jsonQuote(s string) string {
 	}
 	return string(b)
 }
+
+func TestPostingStatusTracksExternalEdits(t *testing.T) {
+	srv, root := setup(t)
+	h := srv.Handler()
+	add := func(bucket, name string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(root, bucket, name), []byte("names only"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(want string, postedCount int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", "/api/posting-status", nil))
+		var result struct {
+			Matches     map[string]string
+			PostedCount int
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || w.Code != 200 {
+			t.Fatalf("status %d %s", w.Code, w.Body)
+		}
+		if len(result.Matches) != 3 || result.PostedCount != postedCount || result.Matches["Shot.01.JPG"] != want || result.Matches["two.jpg"] != "" || result.Matches["three.png"] != "" {
+			t.Fatalf("unexpected posting status %+v", result)
+		}
+	}
+	for _, name := range []string{"Shot.01.JPG", "two.jpg", "three.png"} {
+		add("posting", name)
+	}
+	add("posted", "two-Edit.jpg")
+	add("posted", "three copy.jpg")
+	add("posted", "three.txt")
+	add("posted", "extra.jpg")
+	check("", 3)
+	add("posted", "sHot.01.png")
+	check("sHot.01.png", 4)
+	add("posted", "shot.01.webp")
+	check("sHot.01.png", 5)
+	if err := os.Rename(filepath.Join(root, "posted", "sHot.01.png"), filepath.Join(root, "posted", "other.png")); err != nil {
+		t.Fatal(err)
+	}
+	check("shot.01.webp", 5)
+}

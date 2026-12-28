@@ -65,6 +65,14 @@ Library and search results group photos by camera make and model. Each section s
 
 To move photos, click a destination in the selection bar or drag the selection onto a category card. Sorta asks for confirmation before moving multiple photos. **Undo** reverses a bulk move as one operation.
 
+### Track edits in Posting
+
+Keep originals in `posting/` and save finished edits in `posted/`. The **Posting** card shows how many originals still need edits. Open it to switch between **All**, **Pending**, and **Posted**. A green tick at the bottom right of a thumbnail means Sorta found an edit. Hover over the tick to see its filename.
+
+Sorta compares supported image filenames, ignoring capitalization and the final extension. For example, `DSC001.JPG` matches `dsc001.png` but not `DSC001-Edit.jpg`. Multiple edits of one original count once. The separate **Posted** category shows every image in the archive.
+
+Sorta checks again when you open Posting or return to the browser. Use the refresh button to check immediately. Matching only reads filenames and never moves files.
+
 ### Inspect a photo
 
 Click a thumbnail to open the viewer. Use the arrow keys to browse, `*` to toggle a favorite, or `Esc` to return to the grid. While the viewer is open, decision keys apply to the displayed photo even if you selected several in the grid.
@@ -147,7 +155,7 @@ Read `GET /api/config` first. Send its `directoryId` as the `X-Sorta-Directory` 
 | Operation | Routes |
 | --- | --- |
 | Choose or set a folder | `POST /api/config/choose`, `PUT /api/config` |
-| Browse | `GET /api/photos`, `GET /api/library/{bucket}`, `GET /api/stats` |
+| Browse | `GET /api/photos`, `GET /api/library/{bucket}`, `GET /api/posting-status`, `GET /api/stats` |
 | Previews | `GET /photos/{filename}`, `GET /photos/{bucket}/{filename}` with optional `?size=thumb` |
 | Inspect | `GET /api/photos/{filename}/exif`, `POST /api/photos/{filename}/reveal` |
 | Session and favorites | `GET` or `PUT /api/session`, `GET /api/favorites`, `PUT /api/photos/{filename}/star` |

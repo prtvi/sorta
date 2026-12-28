@@ -219,6 +219,17 @@ export async function fetchPhotos(): Promise<PhotosResponse> {
   return parseJSON<PhotosResponse>(res)
 }
 
+export async function fetchPostingStatus(signal: AbortSignal) {
+  const res = await directoryFetch('/api/posting-status', { signal })
+  const { matches, postedCount } = await parseJSON<{
+    matches: Record<string, string>
+    postedCount: number
+  }>(res)
+  const files = new Map(Object.entries(matches))
+  const posted = [...files.values()].filter(Boolean).length
+  return { files, postedCount, posted, pending: files.size - posted }
+}
+
 export async function fetchStats(): Promise<StatsResponse> {
   const res = await directoryFetch('/api/stats')
   return parseJSON<StatsResponse>(res)
