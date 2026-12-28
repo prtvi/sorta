@@ -56,6 +56,7 @@ func ScanBucketDir(dir, urlPrefix string) ([]models.Photo, error) {
 }
 
 type timedPhoto struct {
+	camera  string
 	name    string
 	t       time.Time // sort key: EXIF capture time, else file mod time
 	takenAt string    // set only when EXIF/capture metadata is available
@@ -103,7 +104,9 @@ func scanDir(dir, urlPrefix string) ([]models.Photo, error) {
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			path := filepath.Join(dir, items[i].name)
-			if t, ok := exifmeta.CaptureTime(path); ok {
+			t, camera := exifmeta.CaptureInfo(path)
+			items[i].camera = camera
+			if !t.IsZero() {
 				items[i].t = t
 				items[i].takenAt = t.Format("2006-01-02 15:04:05")
 				return
@@ -135,8 +138,9 @@ func scanDir(dir, urlPrefix string) ([]models.Photo, error) {
 	photos := make([]models.Photo, 0, len(items))
 	for _, it := range items {
 		p := models.Photo{
-			Name: it.name,
-			URL:  urlPrefix + it.name,
+			Camera: it.camera,
+			Name:   it.name,
+			URL:    urlPrefix + it.name,
 		}
 		if it.takenAt != "" {
 			p.TakenAt = it.takenAt

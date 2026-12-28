@@ -34,6 +34,7 @@ import {
 import { formatDirSize } from './format'
 import { useKeyboard } from './hooks/useKeyboard'
 import { packJustifiedRows } from './justifiedLayout'
+import { deviceLayout, groupByDevice } from './deviceGroups'
 import PreviewImg from './PreviewImg'
 import { areDirectoryPreviewsReady } from './previewWarm'
 import ZoomableImage from './ZoomableImage'
@@ -101,6 +102,28 @@ const libraryDataCache = new Map<Bucket, LibraryResponse>()
 
 type SearchHit = { photo: Photo; bucket: Bucket }
 
+function DeviceHeading({ name, count, expanded, onToggle }: {
+  name: string
+  count: number
+  expanded: boolean
+  onToggle: () => void
+}) {
+  return (
+    <h3 className="device-heading">
+      <button type="button" aria-expanded={expanded} onClick={onToggle}
+        onKeyDown={e => {
+          if (e.key === 'Enter' || e.key === ' ') e.stopPropagation()
+        }}>
+        <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+          <path d="m6 3 5 5-5 5" fill="none" stroke="currentColor" strokeWidth="1.8" />
+        </svg>
+        {name}
+        <span>{count.toLocaleString()} {count === 1 ? 'photo' : 'photos'}</span>
+      </button>
+    </h3>
+  )
+}
+
 function matchPhotoName(name: string, query: string): boolean {
   return name.toLowerCase().includes(query.toLowerCase())
 }
@@ -124,7 +147,6 @@ export default function LibraryView({
   )
   const [photos, setPhotos] = useState<Photo[]>([])
   const [bursts, setBursts] = useState<BurstGroup[]>([])
-  const [singles, setSingles] = useState<Photo[]>([])
   const [listLoading, setListLoading] = useState(true)
   const [counts, setCounts] = useState({
     root: 0,
@@ -137,6 +159,7 @@ export default function LibraryView({
   })
   const [dirSizeBytes, setDirSizeBytes] = useState<number | null>(null)
   const [focused, setFocused] = useState(0)
+  const [collapsed, setCollapsed] = useState<Set<string>>(new Set())
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [viewer, setViewer] = useState<Photo | null>(null)
   const [showExif, setShowExif] = useState(false)
@@ -201,10 +224,23 @@ export default function LibraryView({
     (b: Bucket, data: LibraryResponse, focusName?: string) => {
       setPhotos(data.photos)
       setBursts(data.bursts ?? [])
-      setSingles(data.singles ?? data.photos)
       setDirSizeBytes(typeof data.dir_size_bytes === 'number' ? data.dir_size_bytes : null)
       setSelected(new Set())
-      const list = starredOnly ? data.photos.filter((p) => starred.has(p.name)) : data.photos
+      let folded = b === bucket ? collapsed : new Set<string>()
+      // Undo and explicit jumps must reveal the restored photo.
+      if (focusName && folded.size) {
+        const group = groupByDevice(data.photos, p => p).find(g => g.items.some(p => p.name === focusName))
+        if (group && folded.has(group.key)) {
+          const next = new Set(folded)
+          next.delete(group.key)
+          folded = next
+          setCollapsed(next)
+        }
+      }
+      const { visiblePhotos: list } = deviceLayout(
+        starredOnly && b === bucket ? data.photos.filter(p => starred.has(p.name)) : data.photos,
+        data.bursts ?? [], folded,
+      )
       let idx = 0
       if (focusName) {
         const i = list.findIndex((p) => p.name === focusName)
@@ -214,7 +250,7 @@ export default function LibraryView({
       if (list[idx]) onSession(b, list[idx].name)
       if (data.stats) applyCountsFromStats(data.stats)
     },
-    [onSession, applyCountsFromStats, starredOnly, starred],
+    [onSession, applyCountsFromStats, starredOnly, starred, bucket, collapsed],
   )
 
   const invalidateCache = useCallback((...buckets: Bucket[]) => {
@@ -249,7 +285,6 @@ export default function LibraryView({
         // previous bucket's photos (or a false "No photos") under the new label.
         setPhotos([])
         setBursts([])
-        setSingles([])
         setDirSizeBytes(null)
         setSelected(new Set())
         setFocused(0)
@@ -339,6 +374,13 @@ export default function LibraryView({
     async (name: string) => {
       if (!name || starBusy) return
       const next = !starred.has(name)
+      if (starredOnly && !next) {
+        setSelected(prev => {
+          const remaining = new Set(prev)
+          remaining.delete(name)
+          return remaining
+        })
+      }
       setStarBusy(true)
       setStarred((prev) => {
         const n = new Set(prev)
@@ -360,27 +402,12 @@ export default function LibraryView({
         setStarBusy(false)
       }
     },
-    [starred, starBusy, onToast],
+    [starred, starredOnly, starBusy, onToast],
   )
 
-  const visiblePhotos = useMemo(
-    () => (starredOnly ? photos.filter((p) => starred.has(p.name)) : photos),
-    [starredOnly, photos, starred],
-  )
-
-  const visibleBursts = useMemo(() => {
-    if (!starredOnly) return bursts
-    return bursts
-      .map((g) => {
-        const gp = g.photos.filter((p) => starred.has(p.name))
-        return { ...g, photos: gp, size: gp.length }
-      })
-      .filter((g) => g.photos.length > 0)
-  }, [starredOnly, bursts, starred])
-
-  const visibleSingles = useMemo(
-    () => (starredOnly ? singles.filter((p) => starred.has(p.name)) : singles),
-    [starredOnly, singles, starred],
+  const { sections, visibleBursts, visiblePhotos } = useMemo(
+    () => deviceLayout(starredOnly ? photos.filter(p => starred.has(p.name)) : photos, bursts, collapsed),
+    [photos, bursts, starredOnly, starred, collapsed],
   )
 
   const starredInBucket = useMemo(
@@ -398,15 +425,24 @@ export default function LibraryView({
       .map((photo) => ({ photo, bucket }))
   }, [photos, searchTrimmed, bucket])
 
-  const displaySearchHits = searchExpanded ? (searchAllHits ?? []) : localSearchHits
+  const searchHits = searchExpanded ? searchAllHits : localSearchHits
+  const searchGroups = useMemo(() => {
+    const hits = searchHits ?? []
+    return groupByDevice(starredOnly ? hits.filter(h => starred.has(h.photo.name)) : hits, h => h.photo)
+  }, [searchHits, starredOnly, starred])
+  const displaySearchHits = useMemo(() => searchGroups.flatMap(group => group.items), [searchGroups])
+  const selectAllPhotos = useMemo(
+    () => searchActive ? searchGroups.flatMap(g => collapsed.has(g.key) ? [] : g.items.map(hit => hit.photo)) : visiblePhotos,
+    [searchActive, searchGroups, collapsed, visiblePhotos],
+  )
   const showExpandSearch =
-    searchActive && !searchExpanded && localSearchHits.length === 0 && !searchExpanding
+    searchActive && !searchExpanded && displaySearchHits.length === 0 && !searchExpanding
   const searchNotFound =
     searchActive &&
     searchExpanded &&
     !searchExpanding &&
     searchAllHits !== null &&
-    searchAllHits.length === 0
+    displaySearchHits.length === 0
 
   const closeSearch = useCallback(() => {
     setSearchOpen(false)
@@ -464,17 +500,13 @@ export default function LibraryView({
       if (hit.bucket !== bucket) {
         await loadBucket(hit.bucket, hit.photo.name)
       } else {
-        const i = photos.findIndex((p) => p.name === hit.photo.name)
-        if (i >= 0) {
-          const vis = starredOnly ? photos.filter((p) => starred.has(p.name)) : photos
-          const vi = vis.findIndex((p) => p.name === hit.photo.name)
-          setFocused(vi >= 0 ? vi : 0)
-        }
+        const i = visiblePhotos.findIndex((p) => p.name === hit.photo.name)
+        setFocused(Math.max(0, i))
       }
       setViewer(hit.photo)
       shownAt.current = Date.now()
     },
-    [closeSearch, bucket, loadBucket, photos, starredOnly, starred],
+    [closeSearch, bucket, loadBucket, visiblePhotos],
   )
 
   useEffect(() => {
@@ -482,6 +514,8 @@ export default function LibraryView({
     setSearchAllHits(null)
     setSearchExpanding(false)
     setStarredOnly(false)
+    setCollapsed(new Set())
+    lastClickRef.current = -1
   }, [bucket])
 
   useEffect(() => {
@@ -494,7 +528,33 @@ export default function LibraryView({
     searchInputRef.current?.focus()
   }, [searchOpen])
 
+  useEffect(() => {
+    if (searchActive) setSelected(new Set())
+  }, [searchActive, searchQuery, searchExpanded])
+
   const pendingFocusName = useRef<string | null>(null)
+  const togglingGroup = useRef(false)
+  const toggleGroup = (key: string) => {
+    const next = new Set(collapsed)
+    if (next.has(key)) {
+      next.delete(key)
+    } else {
+      next.add(key)
+      const section = sections.find(s => s.key === key)
+      if (section && selected.size) {
+        const remaining = new Set(selected)
+        for (const photo of section.singles) remaining.delete(photo.name)
+        for (const burst of section.bursts) {
+          for (const photo of burst.photos) remaining.delete(photo.name)
+        }
+        setSelected(remaining)
+      }
+    }
+    lastClickRef.current = -1
+    pendingFocusName.current = visiblePhotos[focused]?.name ?? null
+    togglingGroup.current = true
+    setCollapsed(next)
+  }
 
   useEffect(() => {
     if (pendingFocusName.current) {
@@ -525,7 +585,11 @@ export default function LibraryView({
   }, [active, visiblePhotos, focused, bucket, onSession])
 
   useEffect(() => {
-    if (viewer) return
+    if (togglingGroup.current) {
+      togglingGroup.current = false
+      return
+    }
+    if (viewer || document.activeElement?.closest('.device-heading')) return
     focusedTileRef.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
   }, [focused, visiblePhotos, viewer])
 
@@ -544,8 +608,9 @@ export default function LibraryView({
 
   const advanceViewerAfterRemove = useCallback(
     (prev: Photo[], removed: Set<string>) => {
-      const nextAll = prev.filter((p) => !removed.has(p.name))
-      const next = starredOnly ? nextAll.filter((p) => starred.has(p.name)) : nextAll
+      const before = visiblePhotos
+      const remaining = prev.filter(p => !removed.has(p.name) && (!starredOnly || starred.has(p.name)))
+      const { visiblePhotos: next } = deviceLayout(remaining, pruneBursts(bursts, removed), collapsed)
       if (!viewer || !removed.has(viewer.name)) {
         setFocused((f) => Math.min(f, Math.max(0, next.length - 1)))
         return
@@ -556,12 +621,12 @@ export default function LibraryView({
         setFocused(0)
         return
       }
-      const nextIdx = idx >= 0 ? idx : Math.min(Math.max(prev.findIndex((p) => p.name === viewer.name), 0), next.length - 1)
+      const nextIdx = idx >= 0 ? idx : Math.min(Math.max(before.findIndex((p) => p.name === viewer.name), 0), next.length - 1)
       setFocused(nextIdx)
       setViewer(next[nextIdx])
       shownAt.current = Date.now()
     },
-    [viewer, starredOnly, starred],
+    [viewer, visiblePhotos, bursts, starredOnly, starred, collapsed],
   )
 
   const doMove = useCallback(
@@ -582,7 +647,6 @@ export default function LibraryView({
             return prev.filter((p) => p.name !== names[0])
           })
           setBursts((prev) => pruneBursts(prev, removed))
-          setSingles((prev) => prev.filter((p) => !removed.has(p.name)))
           setSelected((prev) => {
             const n = new Set(prev)
             n.delete(names[0])
@@ -611,7 +675,6 @@ export default function LibraryView({
             return prev.filter((p) => !ok.has(p.name))
           })
           setBursts((prev) => pruneBursts(prev, ok))
-          setSingles((prev) => prev.filter((p) => !ok.has(p.name)))
           setSelected(new Set())
           invalidateCache(bucket, to)
           if (res.stats) {
@@ -889,7 +952,6 @@ export default function LibraryView({
           return prev.filter((p) => !moved.has(p.name))
         })
         setBursts((prev) => prev.filter((g) => !g.photos.some((p) => moved.has(p.name))))
-        setSingles((prev) => prev.filter((p) => !moved.has(p.name)))
         setSelected(new Set())
         invalidateCache()
         onToast(`Kept ${keepName} · discarded ${Math.max(0, res.moved.length - 1)}`, 'liked')
@@ -937,8 +999,6 @@ export default function LibraryView({
     })
   }, [])
 
-  const gridItems = visibleBursts.length > 0 ? visibleSingles : visiblePhotos
-
   useEffect(() => {
     const el = justifiedRef.current
     if (!el) return
@@ -949,17 +1009,16 @@ export default function LibraryView({
     ro.observe(el)
     setContainerWidth(el.clientWidth)
     return () => ro.disconnect()
-  }, [gridItems.length, bucket, searchOpen])
+  }, [visiblePhotos.length, bucket, searchActive])
 
-  const justifiedRows = useMemo(() => {
-    const items = gridItems.map((p) => ({
+  const grids = useMemo(() => sections.map(section => {
+    const items = section.singles.map(p => ({
       name: p.name,
       aspectRatio: aspectRatios.get(p.name) ?? 1,
     }))
-    return packJustifiedRows(items, containerWidth, JUSTIFIED_ROW_HEIGHT, JUSTIFIED_GAP)
-  }, [gridItems, aspectRatios, containerWidth])
+    return { ...section, rows: packJustifiedRows(items, containerWidth, JUSTIFIED_ROW_HEIGHT, JUSTIFIED_GAP) }
+  }), [sections, aspectRatios, containerWidth])
 
-  const gridByName = useMemo(() => new Map(gridItems.map((p) => [p.name, p])), [gridItems])
   const photoIndexByName = useMemo(
     () => new Map(visiblePhotos.map((p, i) => [p.name, i])),
     [visiblePhotos],
@@ -979,11 +1038,11 @@ export default function LibraryView({
 
   const selectRowContaining = useCallback(
     (name: string) => {
-      const row = justifiedRows.find((r) => r.some((t) => t.name === name))
+      const row = grids.flatMap(grid => grid.rows).find(r => r.some(t => t.name === name))
       if (!row) return
       toggleSelectNames(row.map((t) => t.name))
     },
-    [justifiedRows, toggleSelectNames],
+    [grids, toggleSelectNames],
   )
 
   const onTileClick = (index: number, e: React.MouseEvent) => {
@@ -1352,6 +1411,8 @@ export default function LibraryView({
               }
               onClick={() => {
                 pendingFocusName.current = visiblePhotos[focused]?.name ?? null
+                setSelected(new Set())
+                lastClickRef.current = -1
                 setStarredOnly((v) => !v)
               }}
             >
@@ -1442,8 +1503,8 @@ export default function LibraryView({
             <button
               type="button"
               className="btn btn--neutral btn--small"
-              disabled={visiblePhotos.length === 0 || detecting}
-              onClick={() => setSelected(new Set(visiblePhotos.map((p) => p.name)))}
+              disabled={selectAllPhotos.length === 0 || detecting || searchExpanded}
+              onClick={() => setSelected(new Set(selectAllPhotos.map((p) => p.name)))}
             >
               Select All
             </button>
@@ -1508,7 +1569,7 @@ export default function LibraryView({
                           void exportBucketFileList(bucket)
                         }}
                       >
-                        File names (JSON) · {photos.length}
+                        {starredOnly ? 'All bucket file names' : 'File names'} (JSON) · {photos.length}
                       </button>
                       <button
                         type="button"
@@ -1534,7 +1595,7 @@ export default function LibraryView({
                               openPhotoExport(null)
                             }}
                           >
-                            All photos · {photos.length}
+                            {starredOnly ? 'Entire bucket' : 'All photos'} · {photos.length}
                           </button>
                           <button
                             type="button"
@@ -1640,30 +1701,36 @@ export default function LibraryView({
                     ? `${displaySearchHits.length} match${displaySearchHits.length === 1 ? '' : 'es'} across all categories`
                     : `${displaySearchHits.length} match${displaySearchHits.length === 1 ? '' : 'es'} in ${bucketLabel(bucket)}`}
                 </p>
-                <div className="library-search-grid">
-                  {displaySearchHits.map((hit) => (
-                    <button
-                      key={`${hit.bucket}:${hit.photo.name}`}
-                      type="button"
-                      className="library-search-hit"
-                      onClick={() => void openSearchHit(hit)}
-                    >
-                      <div className="library-search-hit-media">
-                        <PreviewImg src={imageUrl(hit.photo.url, 'thumb')} alt={hit.photo.name} />
-                      </div>
-                      <span className="library-search-hit-name" title={hit.photo.name}>
-                        {hit.photo.name}
-                      </span>
-                      {searchExpanded && (
-                        <span className="library-search-hit-bucket muted">{bucketLabel(hit.bucket)}</span>
-                      )}
-                    </button>
-                  ))}
-                </div>
+                {searchGroups.map(group => (
+                  <section className="device-group" key={group.key}>
+                    <DeviceHeading name={group.name} count={group.items.length}
+                      expanded={!collapsed.has(group.key)} onToggle={() => toggleGroup(group.key)} />
+                    {!collapsed.has(group.key) && <div className="library-search-grid">
+                      {group.items.map((hit) => (
+                        <button
+                          key={`${hit.bucket}:${hit.photo.name}`}
+                          type="button"
+                          className="library-search-hit"
+                          onClick={() => void openSearchHit(hit)}
+                        >
+                          <div className="library-search-hit-media">
+                            <PreviewImg src={imageUrl(hit.photo.url, 'thumb')} alt={hit.photo.name} />
+                          </div>
+                          <span className="library-search-hit-name" title={hit.photo.name}>
+                            {hit.photo.name}
+                          </span>
+                          {searchExpanded && (
+                            <span className="library-search-hit-bucket muted">{bucketLabel(hit.bucket)}</span>
+                          )}
+                        </button>
+                      ))}
+                    </div>}
+                  </section>
+                ))}
               </>
             ) : showExpandSearch ? (
               <div className="state library-search-empty">
-                <p>Not found in {bucketLabel(bucket)}</p>
+                <p>No matches in {bucketLabel(bucket)}{starredOnly ? ' with these filters' : ''}</p>
                 <p className="muted">Search other categories and Unclassified?</p>
                 <button
                   type="button"
@@ -1695,150 +1762,155 @@ export default function LibraryView({
             <p>No photos here.</p>
             <p className="muted">Photos you move to this bucket will appear here.</p>
           </div>
-        ) : visiblePhotos.length === 0 ? (
+        ) : sections.length === 0 ? (
           <div className="state">
             <p>No starred photos here.</p>
-            <p className="muted">Star photos in the open viewer, or turn off the starred filter.</p>
+            <p className="muted">Clear the active filters to see more photos.</p>
           </div>
         ) : (
-          <div className="library-scroll">
-            {visibleBursts.length > 0 && (
-              <div className="burst-groups">
-                <h3 className="section-title">Bursts</h3>
-                {visibleBursts.map((g) => {
-                  const allSelected = g.photos.length > 0 && g.photos.every((p) => selected.has(p.name))
-                  return (
-                  <div key={g.id} className="burst-group">
-                    <div className="burst-group-header">
-                      <span>
-                        Burst · {g.size} photos
-                        {g.photos[0]?.taken_at ? ` · ${g.photos[0].taken_at}` : ''}
-                      </span>
-                      <button
-                        type="button"
-                        className="btn btn--neutral btn--small"
-                        disabled={busy || detecting || g.photos.length === 0}
-                        onClick={() => {
-                          setSelected((prev) => {
-                            const n = new Set(prev)
-                            if (allSelected) {
-                              for (const p of g.photos) n.delete(p.name)
-                            } else {
-                              for (const p of g.photos) n.add(p.name)
-                            }
-                            return n
-                          })
-                        }}
-                      >
-                        {allSelected ? 'Deselect' : 'Select all'}
-                      </button>
-                    </div>
-                    <div className="burst-group-strip">
-                      {g.photos.map((p) => {
-                        const i = visiblePhotos.findIndex((x) => x.name === p.name)
-                        return (
-                          <div
-                            key={p.name}
-                            ref={focused === i ? focusedTileRef : undefined}
-                            className={`photo-tile photo-tile--burst${showNames ? ' photo-tile--named' : ''}${selected.has(p.name) ? ' photo-tile--selected' : ''}`}
-                            title={p.name}
-                            draggable={bucketAllowsMoves(bucket)}
-                            onDragStart={(e) => onDragStart(e, p.name)}
-                            onClick={(e) => onTileClick(i, e)}
+          <div className="library-scroll" ref={justifiedRef}>
+            {grids.map(grid => (
+              <section key={grid.key} className="device-group">
+                <DeviceHeading name={grid.name} count={grid.count}
+                  expanded={!collapsed.has(grid.key)} onToggle={() => toggleGroup(grid.key)} />
+                {grid.bursts.length > 0 && (
+                  <div className="burst-groups">
+                    <h3 className="section-title">Bursts</h3>
+                    {grid.bursts.map((g) => {
+                      const allSelected = g.photos.length > 0 && g.photos.every((p) => selected.has(p.name))
+                      return (
+                      <div key={g.id} className="burst-group">
+                        <div className="burst-group-header">
+                          <span>
+                            Burst · {g.size} photos
+                            {g.photos[0]?.taken_at ? ` · ${g.photos[0].taken_at}` : ''}
+                          </span>
+                          <button
+                            type="button"
+                            className="btn btn--neutral btn--small"
+                            disabled={busy || detecting || g.photos.length === 0}
+                            onClick={() => {
+                              setSelected((prev) => {
+                                const n = new Set(prev)
+                                if (allSelected) {
+                                  for (const p of g.photos) n.delete(p.name)
+                                } else {
+                                  for (const p of g.photos) n.add(p.name)
+                                }
+                                return n
+                              })
+                            }}
                           >
-                            <div className="photo-tile-media">
-                              <label className="photo-check" onClick={(e) => e.stopPropagation()}>
-                                <input
-                                  type="checkbox"
-                                  checked={selected.has(p.name)}
-                                  onChange={() => toggleSelect(p.name)}
-                                />
-                              </label>
-                              <PreviewImg src={imageUrl(p.url, 'thumb')} alt={p.name} />
-                              {starred.has(p.name) && (
-                                <span className="photo-star-badge" title="Starred" aria-label="Starred">
-                                  ★
-                                </span>
-                              )}
-                              {bucketAllowsMoves(bucket) && (
-                                <button
-                                  type="button"
-                                  className="burst-keep-one"
-                                  disabled={busy || detecting}
-                                  onClick={(e) => {
-                                    e.stopPropagation()
-                                    void runBurstKeep(p.name)
-                                  }}
-                                  title="Keep this, move rest to Disliked"
-                                >
-                                  Keep
-                                </button>
-                              )}
-                            </div>
-                            {showNames && <span className="photo-tile-name">{p.name}</span>}
-                          </div>
-                        )
-                      })}
+                            {allSelected ? 'Deselect' : 'Select all'}
+                          </button>
+                        </div>
+                        <div className="burst-group-strip">
+                          {g.photos.map((p) => {
+                            const i = photoIndexByName.get(p.name) ?? -1
+                            return (
+                              <div
+                                key={p.name}
+                                ref={focused === i ? focusedTileRef : undefined}
+                                className={`photo-tile photo-tile--burst${showNames ? ' photo-tile--named' : ''}${selected.has(p.name) ? ' photo-tile--selected' : ''}`}
+                                title={p.name}
+                                draggable={bucketAllowsMoves(bucket)}
+                                onDragStart={(e) => onDragStart(e, p.name)}
+                                onClick={(e) => onTileClick(i, e)}
+                              >
+                                <div className="photo-tile-media">
+                                  <label className="photo-check" onClick={(e) => e.stopPropagation()}>
+                                    <input
+                                      type="checkbox"
+                                      checked={selected.has(p.name)}
+                                      onChange={() => toggleSelect(p.name)}
+                                    />
+                                  </label>
+                                  <PreviewImg src={imageUrl(p.url, 'thumb')} alt={p.name} />
+                                  {starred.has(p.name) && (
+                                    <span className="photo-star-badge" title="Starred" aria-label="Starred">
+                                      ★
+                                    </span>
+                                  )}
+                                  {bucketAllowsMoves(bucket) && !g.partial && (
+                                    <button
+                                      type="button"
+                                      className="burst-keep-one"
+                                      disabled={busy || detecting}
+                                      onClick={(e) => {
+                                        e.stopPropagation()
+                                        void runBurstKeep(p.name)
+                                      }}
+                                      title="Keep this, move rest to Disliked"
+                                    >
+                                      Keep
+                                    </button>
+                                  )}
+                                </div>
+                                {showNames && <span className="photo-tile-name">{p.name}</span>}
+                              </div>
+                            )
+                          })}
+                        </div>
+                      </div>
+                      )
+                    })}
+                  </div>
+                )}
+
+                {grid.singles.length > 0 && (
+                  <div className="singles-section">
+                    {grid.bursts.length > 0 && <h3 className="section-title">Singles</h3>}
+                    <div
+                      className="photo-justified"
+                      style={{ ['--justified-gap' as string]: `${JUSTIFIED_GAP}px` }}
+                    >
+                      {grid.rows.map((row, rowIdx) => (
+                        <div key={rowIdx} className="photo-justified-row">
+                          {row.map((tile) => {
+                            const i = photoIndexByName.get(tile.name) ?? -1
+                            const p = visiblePhotos[i]
+                            if (!p) return null
+                            return (
+                              <div
+                                key={p.name}
+                                ref={focused === i ? focusedTileRef : undefined}
+                                className={`photo-tile photo-tile--justified${showNames ? ' photo-tile--named' : ''}${selected.has(p.name) ? ' photo-tile--selected' : ''}`}
+                                style={{ width: tile.width, height: tile.height }}
+                                title={p.name}
+                                draggable={bucketAllowsMoves(bucket)}
+                                onDragStart={(e) => onDragStart(e, p.name)}
+                                onClick={(e) => onTileClick(i, e)}
+                              >
+                                <div className="photo-tile-media">
+                                  <label className="photo-check" onClick={(e) => e.stopPropagation()}>
+                                    <input
+                                      type="checkbox"
+                                      checked={selected.has(p.name)}
+                                      onChange={() => toggleSelect(p.name)}
+                                    />
+                                  </label>
+                                  <PreviewImg
+                                    src={imageUrl(p.url, 'thumb')}
+                                    alt={p.name}
+                                    onLoad={(e) => noteThumbAspect(p.name, e.currentTarget)}
+                                  />
+                                  {starred.has(p.name) && (
+                                    <span className="photo-star-badge" title="Starred" aria-label="Starred">
+                                      ★
+                                    </span>
+                                  )}
+                                  {showNames && <span className="photo-tile-name">{p.name}</span>}
+                                </div>
+                              </div>
+                            )
+                          })}
+                        </div>
+                      ))}
                     </div>
                   </div>
-                  )
-                })}
-              </div>
-            )}
-
-            {(visibleSingles.length > 0 || visibleBursts.length === 0) && (
-              <div className="singles-section">
-                {visibleBursts.length > 0 && <h3 className="section-title">Singles</h3>}
-                <div
-                  ref={justifiedRef}
-                  className="photo-justified"
-                  style={{ ['--justified-gap' as string]: `${JUSTIFIED_GAP}px` }}
-                >
-                  {justifiedRows.map((row, rowIdx) => (
-                    <div key={rowIdx} className="photo-justified-row">
-                      {row.map((tile) => {
-                        const p = gridByName.get(tile.name)
-                        if (!p) return null
-                        const i = photoIndexByName.get(p.name) ?? -1
-                        return (
-                          <div
-                            key={p.name}
-                            ref={focused === i ? focusedTileRef : undefined}
-                            className={`photo-tile photo-tile--justified${showNames ? ' photo-tile--named' : ''}${selected.has(p.name) ? ' photo-tile--selected' : ''}`}
-                            style={{ width: tile.width, height: tile.height }}
-                            title={p.name}
-                            draggable={bucketAllowsMoves(bucket)}
-                            onDragStart={(e) => onDragStart(e, p.name)}
-                            onClick={(e) => onTileClick(i, e)}
-                          >
-                            <div className="photo-tile-media">
-                              <label className="photo-check" onClick={(e) => e.stopPropagation()}>
-                                <input
-                                  type="checkbox"
-                                  checked={selected.has(p.name)}
-                                  onChange={() => toggleSelect(p.name)}
-                                />
-                              </label>
-                              <PreviewImg
-                                src={imageUrl(p.url, 'thumb')}
-                                alt={p.name}
-                                onLoad={(e) => noteThumbAspect(p.name, e.currentTarget)}
-                              />
-                              {starred.has(p.name) && (
-                                <span className="photo-star-badge" title="Starred" aria-label="Starred">
-                                  ★
-                                </span>
-                              )}
-                              {showNames && <span className="photo-tile-name">{p.name}</span>}
-                            </div>
-                          </div>
-                        )
-                      })}
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
+                )}
+              </section>
+            ))}
           </div>
         )}
       </section>

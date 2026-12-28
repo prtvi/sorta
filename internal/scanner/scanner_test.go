@@ -190,3 +190,22 @@ func TestListImageNames(t *testing.T) {
 		t.Fatalf("got %v", names)
 	}
 }
+
+func TestScanDeviceWithoutCaptureTime(t *testing.T) {
+	// JPEG APP1 with two ASCII IFD entries, Make and Model, and no date.
+	dir := t.TempDir()
+	tiff := "II\x2a\x00\x08\x00\x00\x00\x02\x00" +
+		"\x0f\x01\x02\x00\x05\x00\x00\x00\x26\x00\x00\x00" +
+		"\x10\x01\x02\x00\x0a\x00\x00\x00\x2b\x00\x00\x00" +
+		"\x00\x00\x00\x00SONY\x00ILCE-6400\x00"
+	app1 := "Exif\x00\x00" + tiff
+	jpeg := append([]byte{0xff, 0xd8, 0xff, 0xe1, 0, byte(len(app1) + 2)}, app1...)
+	jpeg = append(jpeg, 0xff, 0xd9)
+	if err := os.WriteFile(filepath.Join(dir, "camera.jpg"), jpeg, 0600); err != nil {
+		t.Fatal(err)
+	}
+	photos, err := scanner.ScanBucketDir(dir, "/photos/liked/")
+	if err != nil || len(photos) != 1 || photos[0].Camera != "SONY ILCE-6400" || photos[0].TakenAt != "" {
+		t.Fatalf("got %+v, %v", photos, err)
+	}
+}

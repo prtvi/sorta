@@ -37,6 +37,7 @@ func (b Bucket) Movable() bool {
 
 // Photo represents a photo file.
 type Photo struct {
+	Camera     string `json:"camera,omitempty"`
 	Name       string `json:"name"`
 	URL        string `json:"url"`
 	BurstID    string `json:"burst_id,omitempty"`

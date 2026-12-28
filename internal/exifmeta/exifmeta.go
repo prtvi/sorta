@@ -60,26 +60,32 @@ func Read(path string) (Metadata, error) {
 
 // CaptureTime returns the photo's capture timestamp when available.
 func CaptureTime(path string) (time.Time, bool) {
+	t, _ := CaptureInfo(path)
+	return t, !t.IsZero()
+}
+
+// CaptureInfo reads the sort key and camera in one pass. Either may be absent.
+func CaptureInfo(path string) (time.Time, string) {
 	f, err := os.Open(path)
 	if err != nil {
-		return time.Time{}, false
+		return time.Time{}, ""
 	}
 	defer f.Close()
 
-	x, err := exif.Decode(f)
-	if err == nil {
+	var camera string
+	if x, err := exif.Decode(f); err == nil {
+		camera = joinCamera(tagString(x, exif.Make), tagString(x, exif.Model))
 		if dt, err := x.DateTime(); err == nil {
-			return dt, true
+			return dt, camera
 		}
 	}
 
 	ext := strings.ToLower(filepath.Ext(path))
 	if (ext == ".heic" || ext == ".heif") && runtime.GOOS == "darwin" {
-		if t, ok := captureTimeMdls(path); ok {
-			return t, true
-		}
+		t, fallback := captureInfoMdls(path)
+		return t, firstNonEmpty(camera, fallback)
 	}
-	return time.Time{}, false
+	return time.Time{}, camera
 }
 
 func fromGoExif(x *exif.Exif) Metadata {
@@ -264,11 +270,12 @@ func fromMdls(path string) (Metadata, bool) {
 	return m, !m.Empty() || m.HasGPS
 }
 
-func captureTimeMdls(path string) (time.Time, bool) {
-	cmd := exec.Command("mdls", "-name", "kMDItemContentCreationDate", "-name", "kMDItemDateCreated", path)
+func captureInfoMdls(path string) (time.Time, string) {
+	cmd := exec.Command("mdls", "-name", "kMDItemContentCreationDate", "-name", "kMDItemDateCreated",
+		"-name", "kMDItemAcquisitionMake", "-name", "kMDItemAcquisitionModel", path)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return time.Time{}, false
+		return time.Time{}, ""
 	}
 	vals := map[string]string{}
 	for _, m := range mdlsLine.FindAllStringSubmatch(string(out), -1) {
@@ -278,15 +285,16 @@ func captureTimeMdls(path string) (time.Time, bool) {
 		}
 		vals[key] = strings.Trim(raw, `"`)
 	}
+	camera := joinCamera(vals["AcquisitionMake"], vals["AcquisitionModel"])
 	for _, key := range []string{"ContentCreationDate", "DateCreated"} {
 		if s := vals[key]; s != "" {
 			if t, err := time.Parse("2006-01-02 15:04:05 -0700", s); err == nil {
-				return t, true
+				return t, camera
 			}
 			if t, err := time.Parse(time.RFC3339, s); err == nil {
-				return t, true
+				return t, camera
 			}
 		}
 	}
-	return time.Time{}, false
+	return time.Time{}, camera
 }

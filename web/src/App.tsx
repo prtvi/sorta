@@ -625,25 +625,6 @@ export default function App() {
     <div className={`app${fullscreen ? ' app--fullscreen' : ''}`}>
       <header className="header">
         <h1 className="brand">Sorta</h1>
-        {root && (
-          <button
-            type="button"
-            className="folder-switch"
-            title={root}
-            aria-label={`Change folder, currently ${root}`}
-            disabled={pathBusy || busy || starBusy}
-            onClick={() => void chooseFolder()}
-          >
-            <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
-              <path d="M3 6a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
-            </svg>
-            <span className="folder-parent">{root.slice(0, lastSeparator)}</span>
-            <span className="folder-name">{root.slice(lastSeparator)}</span>
-            <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
-              <path d="m2 4 4 4 4-4" />
-            </svg>
-          </button>
-        )}
         <nav className="top-nav">
           <button
             type="button"
@@ -667,6 +648,25 @@ export default function App() {
               <span className="progress-sep">·</span>
               {processed} / {stats.total}
             </div>
+          )}
+          {root && (
+            <button
+              type="button"
+              className="folder-switch"
+              title={root}
+              aria-label={`Change folder, currently ${root}`}
+              disabled={pathBusy || busy || starBusy}
+              onClick={() => void chooseFolder()}
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M3 6a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
+              </svg>
+              <span className="folder-parent">{root.slice(0, lastSeparator)}</span>
+              <span className="folder-name">{root.slice(lastSeparator)}</span>
+              <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+                <path d="m2 4 4 4 4-4" />
+              </svg>
+            </button>
           )}
           <button
             type="button"

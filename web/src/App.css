@@ -76,12 +76,14 @@ kbd {
 
 .header-right {
   margin-left: auto;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: var(--space-3);
 }
 
 .progress {
+  white-space: nowrap;
   font-family: var(--mono);
   font-size: 0.95rem;
   color: var(--muted);
@@ -1014,6 +1016,7 @@ kbd {
 
 .library-toolbar-actions {
   display: flex;
+  justify-content: flex-end;
   gap: var(--space-2);
   flex-wrap: wrap;
   align-items: center;
@@ -1108,6 +1111,7 @@ kbd {
 .library-scroll {
   overflow-x: hidden;
   overflow-y: auto;
+  scroll-padding-top: 2.25rem;
   padding-bottom: var(--space-3);
   animation: view-enter 200ms ease both;
   display: flex;
@@ -2148,8 +2152,71 @@ body.sorta-css-fullscreen .app {
     gap: 0.4rem;
   }
 
-  .folder-switch {
-    max-width: calc(100% - 4rem);
-    flex: 1 0 calc(100% - 4rem);
+  .header-right {
+    max-width: 100%;
+    gap: 0.4rem;
   }
+
+  .folder-switch {
+    max-width: none;
+  }
+}
+
+.device-group {
+  min-width: 0;
+  flex: none;
+}
+
+.device-heading {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  background: var(--bg);
+  margin: 0;
+}
+
+.device-heading button {
+  width: 100%;
+  border: 0;
+  padding: 0.25rem 0;
+  text-align: left;
+  color: var(--text);
+  background: transparent;
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  font-size: 0.95rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.device-heading span {
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+.device-heading svg {
+  flex: none;
+  color: var(--muted);
+}
+
+.device-heading button:hover svg {
+  color: var(--text);
+}
+
+.device-heading button[aria-expanded="true"] {
+  margin-bottom: 0.5rem;
+}
+
+.device-heading button[aria-expanded="true"] svg {
+  transform: rotate(90deg);
+}
+
+.device-heading button::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--border);
 }

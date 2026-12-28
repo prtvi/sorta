@@ -11,6 +11,7 @@ export function toastToneForBucket(bucket: Bucket): ToastTone {
 }
 
 export interface Photo {
+  camera?: string
   name: string
   url: string
   burst_id?: string
