@@ -22,7 +22,7 @@ Toggle on-demand EXIF (`I`) when you need camera / lens / exposure — it loads 
 
 Grid of thumbnails per bucket (Unclassified, Liked, Review, Disliked). Multi-select, drag onto sidebar buckets, detect bursts, and export Liked when you’re done.
 
-Library and search results group photos by camera model. Sections start expanded. Click a device name to collapse or expand its photos. Collapsing a section clears its selection and keeps its count visible. Photos without camera metadata appear under **Unknown device** at the end. Grouping only affects the display.
+Library and search results group photos by camera model. Sections start expanded. Use **Select All** next to a device to add its photos to your selection, or **Deselect All** to clear just that device. Selecting a collapsed group opens it. Click a device name to collapse or expand its photos. Collapsing a section clears its selection and keeps its count visible. Photos without camera metadata appear under **Unknown device** at the end. Grouping only affects the display.
 
 ![Library grid](docs/screenshots/library.png)
 
@@ -63,7 +63,7 @@ Select two or more shots and compare side-by-side; actions apply to the focused 
 
 The app listens on `127.0.0.1:8080` by default and opens your browser.
 
-Run `./bin/sorta` without a path to choose a folder at startup. Click the path just left of the fullscreen button to switch folders without restarting the process. Hover over a shortened path to see it in full. All tabs connected to the same process share the active folder. A switch restores the selected folder’s saved session and clears in-memory undo history. Cancelling or choosing the current folder keeps your place.
+Run `./bin/sorta` without a path to choose a folder at startup. Click the folder name just left of the fullscreen button to switch folders without restarting the process. Hover over the folder name to see its full path. All tabs connected to the same process share the active folder. A switch restores the selected folder’s saved session and clears in-memory undo history. Cancelling or choosing the current folder keeps your place.
 
 **Development** (two terminals):
 

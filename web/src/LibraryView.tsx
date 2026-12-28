@@ -102,25 +102,39 @@ const libraryDataCache = new Map<Bucket, LibraryResponse>()
 
 type SearchHit = { photo: Photo; bucket: Bucket }
 
-function DeviceHeading({ name, count, expanded, onToggle }: {
+function DeviceHeading({ name, names, expanded, onToggle, selected, onSelect, disabled }: {
   name: string
-  count: number
+  names: string[]
   expanded: boolean
   onToggle: () => void
+  selected: Set<string>
+  onSelect: (names: string[]) => void
+  disabled: boolean
 }) {
+  const allSelected = names.every(filename => selected.has(filename))
+  const action = allSelected ? 'Deselect All' : 'Select All'
   return (
-    <h3 className="device-heading">
-      <button type="button" aria-expanded={expanded} onClick={onToggle}
-        onKeyDown={e => {
-          if (e.key === 'Enter' || e.key === ' ') e.stopPropagation()
+    <div className="device-heading" onKeyDown={e => {
+      if (e.key === 'Enter' || e.key === ' ') e.stopPropagation()
+    }}>
+      <h3>
+        <button type="button" aria-expanded={expanded} onClick={onToggle}>
+          <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="m6 3 5 5-5 5" fill="none" stroke="currentColor" strokeWidth="1.8" />
+          </svg>
+          {name}
+          <span>{names.length.toLocaleString()} {names.length === 1 ? 'photo' : 'photos'}</span>
+        </button>
+      </h3>
+      <button type="button" className="device-select" disabled={disabled}
+        aria-label={`${action} · ${name}`}
+        onClick={() => {
+          if (!expanded) onToggle()
+          onSelect(names)
         }}>
-        <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
-          <path d="m6 3 5 5-5 5" fill="none" stroke="currentColor" strokeWidth="1.8" />
-        </svg>
-        {name}
-        <span>{count.toLocaleString()} {count === 1 ? 'photo' : 'photos'}</span>
+        {action}
       </button>
-    </h3>
+    </div>
   )
 }
 
@@ -543,10 +557,7 @@ export default function LibraryView({
       const section = sections.find(s => s.key === key)
       if (section && selected.size) {
         const remaining = new Set(selected)
-        for (const photo of section.singles) remaining.delete(photo.name)
-        for (const burst of section.bursts) {
-          for (const photo of burst.photos) remaining.delete(photo.name)
-        }
+        for (const name of section.names) remaining.delete(name)
         setSelected(remaining)
       }
     }
@@ -1703,14 +1714,15 @@ export default function LibraryView({
                 </p>
                 {searchGroups.map(group => (
                   <section className="device-group" key={group.key}>
-                    <DeviceHeading name={group.name} count={group.items.length}
+                    <DeviceHeading name={group.name} names={group.items.map(hit => hit.photo.name)}
+                      selected={selected} onSelect={toggleSelectNames} disabled={busy || detecting || searchExpanded}
                       expanded={!collapsed.has(group.key)} onToggle={() => toggleGroup(group.key)} />
                     {!collapsed.has(group.key) && <div className="library-search-grid">
                       {group.items.map((hit) => (
                         <button
                           key={`${hit.bucket}:${hit.photo.name}`}
                           type="button"
-                          className="library-search-hit"
+                          className={`library-search-hit${!searchExpanded && selected.has(hit.photo.name) ? ' library-search-hit--selected' : ''}`}
                           onClick={() => void openSearchHit(hit)}
                         >
                           <div className="library-search-hit-media">
@@ -1771,7 +1783,8 @@ export default function LibraryView({
           <div className="library-scroll" ref={justifiedRef}>
             {grids.map(grid => (
               <section key={grid.key} className="device-group">
-                <DeviceHeading name={grid.name} count={grid.count}
+                <DeviceHeading name={grid.name} names={grid.names}
+                  selected={selected} onSelect={toggleSelectNames} disabled={busy || detecting || listLoading}
                   expanded={!collapsed.has(grid.key)} onToggle={() => toggleGroup(grid.key)} />
                 {grid.bursts.length > 0 && (
                   <div className="burst-groups">

@@ -27,7 +27,8 @@ export function deviceLayout(photos: Photo[], bursts: BurstGroup[], collapsed?: 
   }
 
   const sections = groupByDevice(photos, p => p).map(({ key, name, items }) => {
-    if (collapsed?.has(key)) return { key, name, count: items.length, bursts: [], singles: [] }
+    const names = items.map(p => p.name)
+    if (collapsed?.has(key)) return { key, name, names, bursts: [], singles: [] }
     const local = new Map<string, DisplayBurst>()
     for (const photo of items) {
       const burst = byFile.get(photo.name)
@@ -45,7 +46,7 @@ export function deviceLayout(photos: Photo[], bursts: BurstGroup[], collapsed?: 
     const grouped = [...local.values()].filter(g => g.size > 1)
     const inBurst = new Set(grouped.flatMap(g => g.photos.map(p => p.name)))
     const singles = items.filter(p => !inBurst.has(p.name))
-    return { key, name, count: items.length, bursts: grouped, singles }
+    return { key, name, names, bursts: grouped, singles }
   })
 
   return {
