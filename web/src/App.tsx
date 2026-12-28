@@ -23,6 +23,8 @@ import {
   type PhotoAction,
   type PreviewWarmupStatus,
   type Stats,
+  type SessionState,
+  type ConfigResponse,
   type ToastTone,
 } from './api'
 import CompareMode from './CompareMode'
@@ -31,7 +33,6 @@ import LibraryView from './LibraryView'
 import {
   areDirectoryPreviewsReady,
   markDirectoryPreviewsReady,
-  resetDirectoryPreviewsReady,
 } from './previewWarm'
 import ThumbWarmupScreen from './ThumbWarmupScreen'
 import ZoomableImage from './ZoomableImage'
@@ -104,7 +105,8 @@ export default function App() {
     setLibraryTouch(buckets)
     setLibraryEpoch((n) => n + 1)
   }, [])
-  const [needsPath, setNeedsPath] = useState(false)
+  const [config, setConfig] = useState<ConfigResponse | null>(null)
+  const needsPath = config?.configured === false
   const [pathBusy, setPathBusy] = useState(false)
   const [pathError, setPathError] = useState<string | null>(null)
   const [dirWarmStatus, setDirWarmStatus] = useState<PreviewWarmupStatus | null>(null)
@@ -129,16 +131,26 @@ export default function App() {
   }, [])
 
   const sessionSaveTimer = useRef<number | null>(null)
-  const persistSession = useCallback((mode: string, photo: string, bucket: string) => {
-    // Resume position only — debounce so arrow-key browsing doesn't hit disk every frame.
+  const pendingSession = useRef<SessionState | null>(null)
+  const sessionWrite = useRef(Promise.resolve())
+  const flushSession = useCallback(() => {
     if (sessionSaveTimer.current != null) window.clearTimeout(sessionSaveTimer.current)
-    sessionSaveTimer.current = window.setTimeout(() => {
-      sessionSaveTimer.current = null
-      void saveSession({ mode, lastPhoto: photo, lastBucket: bucket }).catch(() => {
-        /* non-fatal */
-      })
-    }, 750)
+    sessionSaveTimer.current = null
+    const state = pendingSession.current
+    pendingSession.current = null
+    if (state) {
+      sessionWrite.current = sessionWrite.current
+        .then(() => saveSession(state))
+        .then(() => undefined, () => undefined)
+    }
+    return sessionWrite.current
   }, [])
+
+  const persistSession = useCallback((mode: string, photo: string, bucket: string) => {
+    pendingSession.current = { mode, lastPhoto: photo, lastBucket: bucket }
+    if (sessionSaveTimer.current != null) window.clearTimeout(sessionSaveTimer.current)
+    sessionSaveTimer.current = window.setTimeout(flushSession, 750)
+  }, [flushSession])
 
   useEffect(() => {
     return () => {
@@ -290,38 +302,46 @@ export default function App() {
   }, [ensureDirectoryPreviews, loadCull])
 
   useEffect(() => {
-    void (async () => {
-      try {
-        const cfg = await fetchConfig()
-        if (!cfg.configured) {
-          setNeedsPath(true)
-          return
-        }
-      } catch {
-        /* treat as already configured — fall through to normal boot */
-      }
-      await bootApp()
-    })()
+    let disposed = false
+    void fetchConfig().then((cfg) => {
+      if (disposed) return
+      setConfig(cfg)
+      if (cfg.configured) void bootApp()
+    }).catch((e) => {
+      if (disposed) return
+      setStatus('error')
+      setError(e instanceof Error ? e.message : 'Could not load folder configuration')
+    })
+
+    // Recheck background tabs, including pages restored from browser history.
+    const checkFolder = () => { void fetchConfig().catch(() => {}) }
+    window.addEventListener('focus', checkFolder)
+    window.addEventListener('pageshow', checkFolder)
+    return () => {
+      disposed = true
+      window.removeEventListener('focus', checkFolder)
+      window.removeEventListener('pageshow', checkFolder)
+    }
   }, [bootApp])
 
   const chooseFolder = useCallback(async () => {
-    if (pathBusy) return
+    if (pathBusy || !config) return
     setPathBusy(true)
     setPathError(null)
     try {
+      await flushSession()
       const cfg = await chooseConfigFolder()
-      if (cfg.cancelled || !cfg.configured) {
+      if (!cfg.cancelled && cfg.configured && cfg.directoryId !== config.directoryId) {
+        window.location.reload()
         return
       }
-      resetDirectoryPreviewsReady()
-      setNeedsPath(false)
-      await bootApp()
     } catch (e) {
-      setPathError(e instanceof Error ? e.message : 'Could not open that folder')
-    } finally {
-      setPathBusy(false)
+      const message = e instanceof Error ? e.message : 'Could not open that folder'
+      if (config.configured) showToast(message, 'error')
+      else setPathError(message)
     }
-  }, [pathBusy, bootApp])
+    setPathBusy(false)
+  }, [pathBusy, config, flushSession, showToast])
 
   const current = photos[currentIndex]
 
@@ -477,7 +497,7 @@ export default function App() {
           .map((p) => ({
             name: p.name,
             // Cache-bust so the browser refetches after the file returns to root.
-            url: `${imageUrl(p.url, 'view')}?u=${Date.now()}`,
+            url: `${imageUrl(p.url, 'view')}&u=${Date.now()}`,
           }))
 
         if (restored.length > 0) {
@@ -590,6 +610,9 @@ export default function App() {
     setStatus('ready')
   }
 
+  const root = config?.root ?? ''
+  const lastSeparator = Math.max(0, root.lastIndexOf('/'), root.lastIndexOf('\\'))
+
   const cullSections: { bucket: Bucket; label: string; count: number }[] = [
     { bucket: 'liked', label: 'Liked', count: stats.liked },
     { bucket: 'shortlisted', label: 'Shortlisted', count: stats.shortlisted },
@@ -602,6 +625,25 @@ export default function App() {
     <div className={`app${fullscreen ? ' app--fullscreen' : ''}`}>
       <header className="header">
         <h1 className="brand">Sorta</h1>
+        {root && (
+          <button
+            type="button"
+            className="folder-switch"
+            title={root}
+            aria-label={`Change folder, currently ${root}`}
+            disabled={pathBusy || busy || starBusy}
+            onClick={() => void chooseFolder()}
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M3 6a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
+            </svg>
+            <span className="folder-parent">{root.slice(0, lastSeparator)}</span>
+            <span className="folder-name">{root.slice(lastSeparator)}</span>
+            <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+              <path d="m2 4 4 4 4-4" />
+            </svg>
+          </button>
+        )}
         <nav className="top-nav">
           <button
             type="button"
@@ -711,7 +753,7 @@ export default function App() {
               <div className="state">
                 <p>Could not load photos.</p>
                 {error ? <p className="muted">{error}</p> : null}
-                <button type="button" className="btn btn--neutral" onClick={() => void loadCull()}>
+                <button type="button" className="btn btn--neutral" onClick={() => config ? void loadCull() : window.location.reload()}>
                   Retry
                 </button>
               </div>

@@ -270,8 +270,9 @@ type ExportResponse struct {
 
 // ConfigResponse is GET /api/config and successful PUT/choose.
 type ConfigResponse struct {
-	Configured bool   `json:"configured"`
-	Root       string `json:"root,omitempty"`
+	DirectoryID string `json:"directoryId"`
+	Configured  bool   `json:"configured"`
+	Root        string `json:"root,omitempty"`
 	// Cancelled is set when POST /api/config/choose was dismissed by the user.
 	Cancelled bool `json:"cancelled,omitempty"`
 }

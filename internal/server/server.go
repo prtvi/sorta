@@ -15,8 +15,8 @@ import (
 
 // Server holds HTTP handlers and an in-process undo stack.
 type Server struct {
-	Store   *filesystem.Store
-	storeMu sync.RWMutex
+	Store    *filesystem.Store
+	warmJobs sync.WaitGroup
 
 	mu   sync.Mutex
 	undo []models.UndoEntry
@@ -49,12 +49,13 @@ func New(store *filesystem.Store) *Server {
 	return s
 }
 
-// Handler returns the root mux for the application.
+// Handler owns one active directory for the lifetime of the HTTP listener.
 func (s *Server) Handler() http.Handler {
+	return withLogging(newDirectories(s).handler())
+}
+
+func (s *Server) photoRoutes() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /api/config", s.handleGetConfig)
-	mux.HandleFunc("PUT /api/config", s.handlePutConfig)
-	mux.HandleFunc("POST /api/config/choose", s.handleChooseConfig)
 	mux.HandleFunc("GET /api/photos", s.handleListPhotos)
 	mux.HandleFunc("GET /api/stats", s.handleStats)
 	mux.HandleFunc("GET /api/session", s.handleGetSession)
@@ -76,43 +77,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/export", s.handleExport)
 	mux.HandleFunc("GET /photos/{filename}", s.handleServePhoto)
 	mux.HandleFunc("GET /photos/{bucket}/{filename}", s.handleServeBucketPhoto)
-	return withLogging(s.withRootRequired(mux))
-}
-
-// Configured reports whether a working directory has been set.
-func (s *Server) Configured() bool {
-	s.storeMu.RLock()
-	defer s.storeMu.RUnlock()
-	return s.Store != nil
-}
-
-// SetStore assigns the working-directory store. Returns false if already set.
-func (s *Server) SetStore(store *filesystem.Store) bool {
-	s.storeMu.Lock()
-	defer s.storeMu.Unlock()
-	if s.Store != nil {
-		return false
-	}
-	s.Store = store
-	s.loadWarmDoneFromDisk()
-	return true
-}
-
-func (s *Server) withRootRequired(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		path := r.URL.Path
-		if path == "/api/config" || strings.HasPrefix(path, "/api/config/") {
-			next.ServeHTTP(w, r)
-			return
-		}
-		if strings.HasPrefix(path, "/api/") || strings.HasPrefix(path, "/photos/") {
-			if !s.Configured() {
-				writeError(w, http.StatusServiceUnavailable, "ROOT_NOT_SET", "Photo directory not configured")
-				return
-			}
-		}
-		next.ServeHTTP(w, r)
-	})
+	return mux
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -165,4 +130,3 @@ func libraryFingerprint(photos []models.Photo) string {
 	sort.Strings(names)
 	return strings.Join(names, "\n")
 }
-

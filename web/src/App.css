@@ -2092,3 +2092,64 @@ body.sorta-css-fullscreen .app {
   }
 }
 
+
+.folder-switch {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 45vw;
+  padding: 0.4rem 0.5rem;
+  border: 0;
+  border-radius: 0.35rem;
+  background: transparent;
+  color: var(--muted);
+  font: 0.8rem var(--mono);
+}
+
+.folder-switch:hover,
+.folder-switch:focus-visible {
+  color: var(--text);
+  background: var(--bg-elevated);
+}
+
+.folder-switch:disabled {
+  cursor: wait;
+}
+
+.folder-switch svg {
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.folder-parent,
+.folder-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre;
+}
+
+.folder-parent {
+  margin-left: 0.45rem;
+}
+
+.folder-name {
+  flex: none;
+  max-width: max(0px, calc(100% - 3.25rem));
+  margin-right: 0.45rem;
+}
+
+@media (max-width: 760px) {
+  .header {
+    flex-wrap: wrap;
+    gap: 0.4rem;
+  }
+
+  .folder-switch {
+    max-width: calc(100% - 4rem);
+    flex: 1 0 calc(100% - 4rem);
+  }
+}

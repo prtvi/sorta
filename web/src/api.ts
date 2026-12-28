@@ -23,6 +23,7 @@ export interface Photo {
 export function imageUrl(url: string, size: ImageSize = 'view'): string {
   const [path, query = ''] = url.split('?')
   const params = new URLSearchParams(query)
+  if (directoryId) params.set('dir', directoryId)
   if (size === 'thumb') params.set('size', 'thumb')
   else params.delete('size')
   const q = params.toString()
@@ -151,6 +152,7 @@ export interface SessionState {
 }
 
 export interface ConfigResponse {
+  directoryId: string
   configured: boolean
   root?: string
   cancelled?: boolean
@@ -175,13 +177,29 @@ function withDecision(ms?: number): HeadersInit {
   return { 'X-Decision-Ms': String(Math.round(ms)) }
 }
 
+// Pin this page to its initial directory. Even a late callback from a previous
+// tab must never apply a decision to a new folder with the same filenames.
+let directoryId: string | undefined
+
+async function directoryFetch(url: string, init?: RequestInit): Promise<Response> {
+  if (!directoryId) throw new Error('Folder configuration is still loading')
+  const headers = new Headers(init?.headers)
+  headers.set('X-Sorta-Directory', directoryId)
+  const res = await fetch(url, { ...init, headers })
+  if (res.status === 409 && res.headers.has('X-Sorta-Stale')) window.location.reload()
+  return res
+}
+
 export async function fetchConfig(): Promise<ConfigResponse> {
-  const res = await fetch('/api/config')
-  return parseJSON<ConfigResponse>(res)
+  const res = await fetch('/api/config', { cache: 'no-store' })
+  const cfg = await parseJSON<ConfigResponse>(res)
+  directoryId ??= cfg.directoryId
+  if (cfg.directoryId !== directoryId) window.location.reload()
+  return cfg
 }
 
 export async function setConfigPath(path: string): Promise<ConfigResponse> {
-  const res = await fetch('/api/config', {
+  const res = await directoryFetch('/api/config', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ path }),
@@ -191,27 +209,27 @@ export async function setConfigPath(path: string): Promise<ConfigResponse> {
 
 /** Opens a native folder picker (Finder / Explorer) and configures Sorta with the selection. */
 export async function chooseConfigFolder(): Promise<ConfigResponse> {
-  const res = await fetch('/api/config/choose', { method: 'POST' })
+  const res = await directoryFetch('/api/config/choose', { method: 'POST' })
   return parseJSON<ConfigResponse>(res)
 }
 
 export async function fetchPhotos(): Promise<PhotosResponse> {
-  const res = await fetch('/api/photos')
+  const res = await directoryFetch('/api/photos')
   return parseJSON<PhotosResponse>(res)
 }
 
 export async function fetchStats(): Promise<StatsResponse> {
-  const res = await fetch('/api/stats')
+  const res = await directoryFetch('/api/stats')
   return parseJSON<StatsResponse>(res)
 }
 
 export async function fetchLibrary(bucket: Bucket): Promise<LibraryResponse> {
-  const res = await fetch(`/api/library/${bucket}`)
+  const res = await directoryFetch(`/api/library/${bucket}`)
   return parseJSON<LibraryResponse>(res)
 }
 
 export async function detectBursts(bucket: Bucket): Promise<LibraryResponse> {
-  const res = await fetch(`/api/library/${bucket}/detect-bursts`, { method: 'POST' })
+  const res = await directoryFetch(`/api/library/${bucket}/detect-bursts`, { method: 'POST' })
   return parseJSON<LibraryResponse>(res)
 }
 
@@ -220,7 +238,7 @@ export async function classifyPhoto(
   action: PhotoAction,
   decisionMs?: number,
 ): Promise<ActionResponse> {
-  const res = await fetch(`/api/photos/${encodeURIComponent(filename)}/action`, {
+  const res = await directoryFetch(`/api/photos/${encodeURIComponent(filename)}/action`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...withDecision(decisionMs) },
     body: JSON.stringify({ action }),
@@ -234,7 +252,7 @@ export async function movePhoto(
   to: Bucket,
   decisionMs?: number,
 ): Promise<MoveResponse> {
-  const res = await fetch('/api/photos/move', {
+  const res = await directoryFetch('/api/photos/move', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...withDecision(decisionMs) },
     body: JSON.stringify({ filename, from, to }),
@@ -246,7 +264,7 @@ export async function movePhotosBulk(
   photos: { filename: string; from: Bucket }[],
   to: Bucket,
 ): Promise<BulkMoveResponse> {
-  const res = await fetch('/api/photos/move-bulk', {
+  const res = await directoryFetch('/api/photos/move-bulk', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ photos, to }),
@@ -260,7 +278,7 @@ export async function burstKeep(
   keepAction: PhotoAction = 'liked',
   restAction: PhotoAction = 'disliked',
 ): Promise<BurstKeepResponse> {
-  const res = await fetch(`/api/photos/${encodeURIComponent(filename)}/burst-keep`, {
+  const res = await directoryFetch(`/api/photos/${encodeURIComponent(filename)}/burst-keep`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ keep_action: keepAction, rest_action: restAction, from }),
@@ -291,7 +309,7 @@ export interface ResetUnclassifiedResponse {
 }
 
 export async function resetToUnclassified(): Promise<ResetUnclassifiedResponse> {
-  const res = await fetch('/api/photos/reset-unclassified', { method: 'POST' })
+  const res = await directoryFetch('/api/photos/reset-unclassified', { method: 'POST' })
   return parseJSON<ResetUnclassifiedResponse>(res)
 }
 
@@ -301,7 +319,7 @@ export async function exportBucket(
   opts?: { batchSize?: number; maxBytes?: number; mode?: ExportMode; names?: string[] },
 ): Promise<ExportResponse> {
   const mode = opts?.mode ?? 'compressed'
-  const res = await fetch('/api/export', {
+  const res = await directoryFetch('/api/export', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -317,29 +335,29 @@ export async function exportBucket(
 }
 
 export async function undoLast(): Promise<UndoResponse> {
-  const res = await fetch('/api/undo', { method: 'POST' })
+  const res = await directoryFetch('/api/undo', { method: 'POST' })
   return parseJSON<UndoResponse>(res)
 }
 
 export async function fetchExif(filename: string, from?: Bucket): Promise<ExifMetadata> {
   const q = from && from !== 'root' ? `?from=${encodeURIComponent(from)}` : ''
-  const res = await fetch(`/api/photos/${encodeURIComponent(filename)}/exif${q}`)
+  const res = await directoryFetch(`/api/photos/${encodeURIComponent(filename)}/exif${q}`)
   return parseJSON<ExifMetadata>(res)
 }
 
 export async function revealPhoto(filename: string, from?: Bucket): Promise<{ success: boolean; path?: string }> {
   const q = from ? `?from=${encodeURIComponent(from)}` : ''
-  const res = await fetch(`/api/photos/${encodeURIComponent(filename)}/reveal${q}`, { method: 'POST' })
+  const res = await directoryFetch(`/api/photos/${encodeURIComponent(filename)}/reveal${q}`, { method: 'POST' })
   return parseJSON(res)
 }
 
 export async function fetchSession(): Promise<SessionState> {
-  const res = await fetch('/api/session')
+  const res = await directoryFetch('/api/session')
   return parseJSON<SessionState>(res)
 }
 
 export async function saveSession(state: SessionState): Promise<SessionState> {
-  const res = await fetch('/api/session', {
+  const res = await directoryFetch('/api/session', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(state),
@@ -358,12 +376,12 @@ export interface StarResponse {
 }
 
 export async function fetchFavorites(): Promise<FavoritesState> {
-  const res = await fetch('/api/favorites')
+  const res = await directoryFetch('/api/favorites')
   return parseJSON<FavoritesState>(res)
 }
 
 export async function setPhotoStarred(filename: string, starred: boolean): Promise<StarResponse> {
-  const res = await fetch(`/api/photos/${encodeURIComponent(filename)}/star`, {
+  const res = await directoryFetch(`/api/photos/${encodeURIComponent(filename)}/star`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ starred }),
@@ -401,7 +419,7 @@ export async function fetchPreviewStatus(
   bucket?: Bucket,
   size: PreviewSize = 'thumb',
 ): Promise<PreviewWarmupStatus> {
-  const res = await fetch(`/api/preview/status${previewQuery({ bucket, size })}`)
+  const res = await directoryFetch(`/api/preview/status${previewQuery({ bucket, size })}`)
   return parseJSON<PreviewWarmupStatus>(res)
 }
 
@@ -409,7 +427,7 @@ export async function startPreviewWarmup(
   bucket: Bucket,
   size: PreviewSize = 'thumb',
 ): Promise<PreviewWarmupStatus> {
-  const res = await fetch(`/api/preview/warmup${previewQuery({ bucket, size })}`, {
+  const res = await directoryFetch(`/api/preview/warmup${previewQuery({ bucket, size })}`, {
     method: 'POST',
   })
   return parseJSON<PreviewWarmupStatus>(res)
@@ -417,12 +435,12 @@ export async function startPreviewWarmup(
 
 /** One-shot warmup for every library bucket (thumb + view). */
 export async function fetchDirectoryPreviewStatus(): Promise<PreviewWarmupStatus> {
-  const res = await fetch(`/api/preview/status${previewQuery({ scope: 'directory' })}`)
+  const res = await directoryFetch(`/api/preview/status${previewQuery({ scope: 'directory' })}`)
   return parseJSON<PreviewWarmupStatus>(res)
 }
 
 export async function startDirectoryPreviewWarmup(): Promise<PreviewWarmupStatus> {
-  const res = await fetch(`/api/preview/warmup${previewQuery({ scope: 'directory' })}`, {
+  const res = await directoryFetch(`/api/preview/warmup${previewQuery({ scope: 'directory' })}`, {
     method: 'POST',
   })
   return parseJSON<PreviewWarmupStatus>(res)
@@ -430,6 +448,6 @@ export async function startDirectoryPreviewWarmup(): Promise<PreviewWarmupStatus
 
 /** Stop in-flight warmup without writing a durable warm-done mark. */
 export async function cancelPreviewWarmup(): Promise<PreviewWarmupStatus> {
-  const res = await fetch(`/api/preview/warmup?cancel=1`, { method: 'POST' })
+  const res = await directoryFetch(`/api/preview/warmup?cancel=1`, { method: 'POST' })
   return parseJSON<PreviewWarmupStatus>(res)
 }

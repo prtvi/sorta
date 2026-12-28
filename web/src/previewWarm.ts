@@ -8,7 +8,3 @@ export function areDirectoryPreviewsReady(): boolean {
 export function markDirectoryPreviewsReady(): void {
   directoryPreviewsReady = true
 }
-
-export function resetDirectoryPreviewsReady(): void {
-  directoryPreviewsReady = false
-}

@@ -499,7 +499,7 @@ func (s *Server) startDirectoryWarmup() (models.PreviewWarmupStatus, error) {
 	s.warm.running = true
 	s.warmMu.Unlock()
 
-	go s.runDirectoryWarmup(gen)
+	s.warmJobs.Go(func() { s.runDirectoryWarmup(gen) })
 
 	return models.PreviewWarmupStatus{
 		Bucket:  models.BucketRoot,
@@ -694,7 +694,7 @@ func (s *Server) startWarmup(bucket models.Bucket, size preview.Size) (models.Pr
 	s.warm.running = true
 	s.warmMu.Unlock()
 
-	go s.runWarmup(gen, bucket, size)
+	s.warmJobs.Go(func() { s.runWarmup(gen, bucket, size) })
 
 	return models.PreviewWarmupStatus{
 		Bucket:  bucket,
@@ -789,13 +789,13 @@ func (s *Server) runWarmPool(gen uint64, pending []string) {
 				alive := s.warm.gen == gen
 				s.warmMu.Unlock()
 				if !alive {
-					return
+					continue // Drain queued jobs so a blocked producer can exit on cancellation.
 				}
 				_, _, err := preview.EnsureBoth(s.Store.Root, path)
 				s.warmMu.Lock()
 				if s.warm.gen != gen {
 					s.warmMu.Unlock()
-					return
+					continue // Drain queued jobs so a blocked producer can exit on cancellation.
 				}
 				if err != nil {
 					s.warm.failed++
@@ -839,7 +839,7 @@ func (s *Server) runWarmPoolSized(gen uint64, pending []string, size preview.Siz
 				alive := s.warm.gen == gen
 				s.warmMu.Unlock()
 				if !alive {
-					return
+					continue // Drain queued jobs so a blocked producer can exit on cancellation.
 				}
 				var err error
 				if size == preview.Size(warmSizeBoth) {
@@ -850,7 +850,7 @@ func (s *Server) runWarmPoolSized(gen uint64, pending []string, size preview.Siz
 				s.warmMu.Lock()
 				if s.warm.gen != gen {
 					s.warmMu.Unlock()
-					return
+					continue // Drain queued jobs so a blocked producer can exit on cancellation.
 				}
 				if err != nil {
 					s.warm.failed++

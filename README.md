@@ -61,6 +61,8 @@ Select two or more shots and compare side-by-side; actions apply to the focused 
 
 The app listens on `127.0.0.1:8080` by default and opens your browser.
 
+Run `./bin/sorta` without a path to choose a folder at startup. Click the path beside **Sorta** to switch folders without restarting the process. Hover over a shortened path to see it in full. All tabs connected to the same process share the active folder. A switch restores the selected folder’s saved session and clears in-memory undo history. Cancelling or choosing the current folder keeps your place.
+
 **Development** (two terminals):
 
 ```bash
