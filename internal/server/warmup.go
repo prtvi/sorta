@@ -163,11 +163,15 @@ func bucketImageFingerprint(names []string) string {
 }
 
 func (s *Server) listBucketImageNames(bucket models.Bucket) ([]string, error) {
+	return s.listBucketNames(bucket, models.PhotoKind)
+}
+
+func (s *Server) listBucketNames(bucket models.Bucket, kind models.MediaKind) ([]string, error) {
 	dir, err := s.Store.BucketDir(bucket)
 	if err != nil {
 		return nil, err
 	}
-	return scanner.ListImageNames(dir)
+	return scanner.ListNames(dir, kind)
 }
 
 // warmupBuckets are scanned for directory-wide thumb+view generation.

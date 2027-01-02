@@ -32,9 +32,11 @@ type WarmDoneEntry struct {
 
 // File is the full contents of .sorta/meta.json.
 type File struct {
-	Session   models.SessionState      `json:"session"`
-	Favorites models.FavoritesState    `json:"favorites"`
-	WarmDone  map[string]WarmDoneEntry `json:"warmDone,omitempty"`
+	VideoSession *models.SessionState     `json:"videoSession,omitempty"`
+	LastKind     models.MediaKind         `json:"lastKind,omitempty"`
+	Session      models.SessionState      `json:"session"`
+	Favorites    models.FavoritesState    `json:"favorites"`
+	WarmDone     map[string]WarmDoneEntry `json:"warmDone,omitempty"`
 }
 
 var (

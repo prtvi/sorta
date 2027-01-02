@@ -1,6 +1,7 @@
 package filesystem
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -105,29 +106,106 @@ func (s *Store) ResolveInRoot(name string) (string, error) {
 	return full, nil
 }
 
-// uniqueDestination returns dest if free, otherwise dest with " (n)" before the extension.
-// Never overwrites an existing file.
-func uniqueDestination(dest string) (string, error) {
-	if _, err := os.Stat(dest); os.IsNotExist(err) {
-		return dest, nil
-	} else if err != nil {
-		return "", err
+// Validate both sides at mutation time, including when a bucket has been
+// replaced since the original move. The selected shoot root may itself be a link.
+func (s *Store) checkMovePath(path string, bucket models.Bucket) error {
+	dir, err := s.BucketDir(bucket)
+	if err != nil || !bucket.Movable() || filepath.Dir(path) != dir {
+		return fmt.Errorf("invalid move path")
 	}
-
-	dir := filepath.Dir(dest)
-	base := filepath.Base(dest)
-	ext := filepath.Ext(base)
-	stem := strings.TrimSuffix(base, ext)
-
-	for i := 1; i < 10000; i++ {
-		candidate := filepath.Join(dir, fmt.Sprintf("%s (%d)%s", stem, i, ext))
-		if _, err := os.Stat(candidate); os.IsNotExist(err) {
-			return candidate, nil
-		} else if err != nil {
-			return "", err
+	if bucket != models.BucketRoot {
+		fi, err := os.Lstat(dir)
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if err == nil && !fi.IsDir() {
+			return fmt.Errorf("classification bucket must be a real directory")
 		}
 	}
-	return "", fmt.Errorf("could not find unique destination name")
+	return nil
+}
+
+// Choose one stem for both files before changing either. Lstat treats
+// dangling links as occupied, unlike Stat.
+func (s *Store) movePair(src, target, raw, rawTarget string) (string, string, error) {
+	// Constrain renames even if an external process swaps a parent directory
+	// between validation and the move.
+	root, err := os.OpenRoot(s.Root)
+	if err != nil {
+		return "", "", err
+	}
+	defer root.Close()
+	rename := func(from, to string) error {
+		old, err := filepath.Rel(s.Root, from)
+		if err != nil {
+			return err
+		}
+		next, err := filepath.Rel(s.Root, to)
+		if err != nil {
+			return err
+		}
+		return root.Rename(old, next)
+	}
+	// Companion discovery is case-insensitive, even on case-sensitive volumes.
+	// Check every proposed suffix against the same set of RAW stems.
+	var reserved map[string]bool
+	if scanner.IsSupportedImage(target) {
+		entries, err := os.ReadDir(filepath.Dir(target))
+		if err != nil {
+			return "", "", err
+		}
+		reserved = make(map[string]bool)
+		for _, entry := range entries {
+			name := entry.Name()
+			if !entry.IsDir() && strings.EqualFold(filepath.Ext(name), ".arw") {
+				reserved[strings.ToUpper(strings.TrimSuffix(name, filepath.Ext(name)))] = true
+			}
+		}
+	}
+	ext := filepath.Ext(target)
+	stem := strings.TrimSuffix(target, ext)
+	for i := 0; i < 10000; i++ {
+		suffix := ""
+		if i > 0 {
+			suffix = fmt.Sprintf(" (%d)", i)
+		}
+		if reserved != nil && reserved[strings.ToUpper(filepath.Base(stem)+suffix)] {
+			continue
+		}
+		dest := stem + suffix + ext
+		companion := ""
+		if raw != "" {
+			companion = strings.TrimSuffix(rawTarget, filepath.Ext(rawTarget)) + suffix + filepath.Ext(rawTarget)
+		}
+		occupied := false
+		for _, path := range []string{dest, companion} {
+			if path == "" {
+				continue
+			}
+			if _, err := os.Lstat(path); err == nil {
+				occupied = true
+				break
+			} else if !os.IsNotExist(err) {
+				return "", "", err
+			}
+		}
+		if occupied {
+			continue
+		}
+		if err := rename(src, dest); err != nil {
+			return "", "", err
+		}
+		if raw != "" {
+			if err := rename(raw, companion); err != nil {
+				if rollback := rename(dest, src); rollback != nil {
+					return "", "", fmt.Errorf("sidecar move failed (%v), rollback failed: %w", err, rollback)
+				}
+				return "", "", err
+			}
+		}
+		return dest, companion, nil
+	}
+	return "", "", fmt.Errorf("could not find unique destination name")
 }
 
 // MoveToClassification moves a root-level photo into liked|disliked|sharing.
@@ -216,48 +294,57 @@ func (s *Store) MoveBetweenBuckets(filename string, from, to models.Bucket) (*mo
 	if err != nil {
 		return nil, err
 	}
-	if _, err := os.Stat(src); err != nil {
-		if os.IsNotExist(err) {
-			return nil, os.ErrNotExist
-		}
+	if err := s.checkMovePath(src, from); err != nil {
 		return nil, err
 	}
-
+	// Record the directory entry being renamed, including supported photo links.
+	identity, err := os.Lstat(src)
+	if err != nil {
+		return nil, err
+	}
+	info := identity
+	if scanner.IsSupportedImage(filename) && identity.Mode()&os.ModeSymlink != 0 {
+		info, err = os.Stat(src)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("invalid media file")
+	}
 	destDir, err := s.BucketDir(to)
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(destDir, 0o755); err != nil {
+	target := filepath.Join(destDir, filepath.Base(src))
+	if err := s.checkMovePath(target, to); err != nil {
 		return nil, err
 	}
-
-	dest := filepath.Join(destDir, filepath.Base(src))
-	dest, err = uniqueDestination(dest)
+	if err := os.MkdirAll(destDir, 0755); err != nil {
+		return nil, err
+	}
+	var raw string
+	var rawIdentity os.FileInfo
+	if scanner.IsSupportedImage(filename) {
+		raw, err = findARWCompanion(src)
+		if err != nil {
+			return nil, err
+		}
+		if raw != "" {
+			rawIdentity, err = os.Lstat(raw)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	rawTarget := strings.TrimSuffix(target, filepath.Ext(target)) + filepath.Ext(raw)
+	dest, companion, err := s.movePair(src, target, raw, rawTarget)
 	if err != nil {
 		return nil, err
 	}
-
-	arwSrc := findARWCompanion(src)
-
-	if err := os.Rename(src, dest); err != nil {
-		return nil, err
-	}
-
 	var companions []models.CompanionMove
-	if arwSrc != "" {
-		companionDest, cerr := companionDestination(destDir, dest, arwSrc)
-		if cerr != nil {
-			_ = os.Rename(dest, src)
-			return nil, cerr
-		}
-		if err := os.Rename(arwSrc, companionDest); err != nil {
-			_ = os.Rename(dest, src)
-			return nil, err
-		}
-		companions = append(companions, models.CompanionMove{
-			OriginalPath: arwSrc,
-			Destination:  companionDest,
-		})
+	if raw != "" {
+		companions = []models.CompanionMove{{OriginalPath: raw, Destination: companion, Identity: rawIdentity}}
 	}
 
 	action := models.PhotoAction(to)
@@ -266,6 +353,7 @@ func (s *Store) MoveBetweenBuckets(filename string, from, to models.Bucket) (*mo
 	}
 
 	return &models.ActionRecord{
+		Identity:     identity,
 		Filename:     filepath.Base(dest),
 		OriginalPath: src,
 		Destination:  dest,
@@ -277,15 +365,15 @@ func (s *Store) MoveBetweenBuckets(filename string, from, to models.Bucket) (*mo
 }
 
 // findARWCompanion returns the path of a same-stem .ARW sidecar next to src, or "".
-func findARWCompanion(src string) string {
+func findARWCompanion(src string) (string, error) {
 	if strings.EqualFold(filepath.Ext(src), ".arw") {
-		return ""
+		return "", nil
 	}
 	dir := filepath.Dir(src)
 	stem := strings.TrimSuffix(filepath.Base(src), filepath.Ext(src))
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return ""
+		return "", err
 	}
 	for _, entry := range entries {
 		if entry.IsDir() {
@@ -297,21 +385,10 @@ func findARWCompanion(src string) string {
 		}
 		compStem := strings.TrimSuffix(name, filepath.Ext(name))
 		if strings.EqualFold(compStem, stem) {
-			return filepath.Join(dir, name)
+			return filepath.Join(dir, name), nil
 		}
 	}
-	return ""
-}
-
-// companionDestination places the sidecar beside the moved photo, matching the
-// photo's final stem (including any " (n)" conflict suffix) and preserving the
-// sidecar's original extension casing.
-func companionDestination(destDir, photoDest, companionSrc string) (string, error) {
-	photoBase := filepath.Base(photoDest)
-	photoStem := strings.TrimSuffix(photoBase, filepath.Ext(photoBase))
-	ext := filepath.Ext(companionSrc)
-	dest := filepath.Join(destDir, photoStem+ext)
-	return uniqueDestination(dest)
+	return "", nil
 }
 
 // ListBucketImagePaths returns absolute paths of supported images in a bucket.
@@ -337,21 +414,22 @@ func (s *Store) ListBucketImagePaths(bucket models.Bucket) ([]string, error) {
 
 // ListLibraryBucket returns photos in a bucket (root|liked|shortlisted|posting|sharing|disliked|posted).
 func (s *Store) ListLibraryBucket(bucket models.Bucket) ([]models.Photo, error) {
-	if !bucket.LibraryBucket() {
-		return nil, fmt.Errorf("invalid library bucket")
+	return s.ListMedia(bucket, models.PhotoKind)
+}
+
+func photoPrefix(bucket models.Bucket) string {
+	if bucket == models.BucketRoot {
+		return "/photos/"
 	}
+	return "/photos/" + string(bucket) + "/"
+}
+
+func (s *Store) ListMedia(bucket models.Bucket, kind models.MediaKind) ([]models.Photo, error) {
 	dir, err := s.BucketDir(bucket)
 	if err != nil {
 		return nil, err
 	}
-	var prefix string
-	if bucket == models.BucketRoot {
-		prefix = "/photos/"
-		photos, err := scanner.ScanRoot(dir)
-		return photos, err
-	}
-	prefix = "/photos/" + string(bucket) + "/"
-	return scanner.ScanBucketDir(dir, prefix)
+	return scanner.ScanMedia(dir, photoPrefix(bucket), kind)
 }
 
 // BucketDirSize returns the total byte size of regular files in a bucket directory
@@ -369,106 +447,86 @@ func (s *Store) BucketDirSize(bucket models.Bucket) (int64, error) {
 	return scanner.BytesInDir(dir)
 }
 
+// ErrUndoChanged means the original or its companion no longer matches the move record.
+var ErrUndoChanged = errors.New("file changed since move")
+
+func checkIdentity(path string, original os.FileInfo) error {
+	current, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if original == nil || !os.SameFile(original, current) || current.Size() != original.Size() || !current.ModTime().Equal(original.ModTime()) {
+		return ErrUndoChanged
+	}
+	return nil
+}
+
 // UndoMove restores a previously moved file to its original path.
 // If the original name is taken, a unique name is chosen.
-// Companion sidecars recorded on the action are restored first.
+// Resolve collisions for the recorded pair together before restoring it.
 func (s *Store) UndoMove(rec models.ActionRecord) (string, error) {
-	if _, err := os.Stat(rec.Destination); err != nil {
+	if err := s.checkMovePath(rec.Destination, rec.ToBucket); err != nil {
 		return "", err
 	}
-
-	for _, c := range rec.Companions {
-		if err := undoCompanion(s.Root, c); err != nil {
+	if err := s.checkMovePath(rec.OriginalPath, rec.FromBucket); err != nil {
+		return "", err
+	}
+	if err := checkIdentity(rec.Destination, rec.Identity); err != nil {
+		return "", err
+	}
+	var raw, rawTarget string
+	if len(rec.Companions) > 1 {
+		return "", fmt.Errorf("unexpected companions")
+	}
+	if len(rec.Companions) == 1 {
+		c := rec.Companions[0]
+		if err := s.checkMovePath(c.Destination, rec.ToBucket); err != nil {
 			return "", err
 		}
+		if err := s.checkMovePath(c.OriginalPath, rec.FromBucket); err != nil {
+			return "", err
+		}
+		if err := checkIdentity(c.Destination, c.Identity); err != nil {
+			return "", err
+		}
+		raw, rawTarget = c.Destination, c.OriginalPath
 	}
-
-	dest := rec.OriginalPath
-	rel, err := filepath.Rel(s.Root, dest)
-	if err != nil || strings.HasPrefix(rel, "..") {
-		return "", fmt.Errorf("undo path escapes root")
+	if err := os.MkdirAll(filepath.Dir(rec.OriginalPath), 0755); err != nil {
+		return "", err
 	}
-
-	dest, err = uniqueDestination(dest)
+	dest, _, err := s.movePair(rec.Destination, rec.OriginalPath, raw, rawTarget)
 	if err != nil {
-		return "", err
-	}
-
-	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-		return "", err
-	}
-	if err := os.Rename(rec.Destination, dest); err != nil {
 		return "", err
 	}
 	return filepath.Base(dest), nil
 }
 
-func undoCompanion(root string, c models.CompanionMove) error {
-	if _, err := os.Stat(c.Destination); err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	}
-	dest := c.OriginalPath
-	rel, err := filepath.Rel(root, dest)
-	if err != nil || strings.HasPrefix(rel, "..") {
-		return fmt.Errorf("undo companion path escapes root")
-	}
-	dest, err = uniqueDestination(dest)
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-		return err
-	}
-	return os.Rename(c.Destination, dest)
-}
-
 // CollectStats returns counts from the filesystem.
 func (s *Store) CollectStats() (models.Stats, error) {
-	remaining, err := scanner.CountInDir(s.Root)
-	if err != nil {
-		return models.Stats{}, err
+	return s.MediaStats(models.PhotoKind)
+}
+
+func (s *Store) MediaStats(kind models.MediaKind) (models.Stats, error) {
+	var stats models.Stats
+	for bucket, field := range map[models.Bucket]*int{
+		models.BucketRoot: &stats.Root, models.BucketLiked: &stats.Liked,
+		models.BucketShortlisted: &stats.Shortlisted, models.BucketDisliked: &stats.Disliked,
+		models.BucketSharing: &stats.Sharing, models.BucketPosting: &stats.Posting, models.BucketPosted: &stats.Posted,
+	} {
+		dir, err := s.BucketDir(bucket)
+		if err != nil {
+			return models.Stats{}, err
+		}
+		n, err := scanner.CountMedia(dir, kind)
+		if err != nil {
+			return models.Stats{}, err
+		}
+		*field = n
+		stats.Total += n
 	}
-	liked, err := scanner.CountInDir(filepath.Join(s.Root, "liked"))
-	if err != nil {
-		return models.Stats{}, err
-	}
-	shortlisted, err := scanner.CountInDir(filepath.Join(s.Root, "shortlisted"))
-	if err != nil {
-		return models.Stats{}, err
-	}
-	posting, err := scanner.CountInDir(filepath.Join(s.Root, "posting"))
-	if err != nil {
-		return models.Stats{}, err
-	}
-	disliked, err := scanner.CountInDir(filepath.Join(s.Root, "disliked"))
-	if err != nil {
-		return models.Stats{}, err
-	}
-	sharing, err := scanner.CountInDir(filepath.Join(s.Root, "sharing"))
-	if err != nil {
-		return models.Stats{}, err
-	}
-	posted, err := scanner.CountInDir(filepath.Join(s.Root, "posted"))
-	if err != nil {
-		return models.Stats{}, err
-	}
-	rootSize, err := scanner.BytesInTree(s.Root)
-	if err != nil {
-		return models.Stats{}, err
-	}
-	return models.Stats{
-		Total:            remaining + liked + shortlisted + posting + sharing + disliked + posted,
-		Remaining:        remaining,
-		Root:             remaining,
-		Liked:            liked,
-		Shortlisted:      shortlisted,
-		Posting:          posting,
-		Sharing:          sharing,
-		Disliked:         disliked,
-		Posted:           posted,
-		RootDirSizeBytes: rootSize,
-	}, nil
+	stats.Remaining = stats.Root
+	// Physical disk usage includes both media kinds and sidecars.
+	var err error
+	stats.RootDirSizeBytes, err = scanner.BytesInTree(s.Root)
+	return stats, err
 }

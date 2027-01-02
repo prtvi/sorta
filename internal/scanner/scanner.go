@@ -43,16 +43,36 @@ func IsSupportedImage(name string) bool {
 	return supportedExts[ext]
 }
 
+// Matches identifies candidates by extension only. Stream verification belongs to probing.
+func Matches(name string, kind models.MediaKind) bool {
+	if kind == models.PhotoKind {
+		return IsSupportedImage(name)
+	}
+	if kind == models.VideoKind {
+		switch strings.ToLower(filepath.Ext(name)) {
+		case ".mp4", ".mov", ".m4v", ".mkv", ".avi", ".webm", ".mts", ".m2ts", ".mxf":
+			return true
+		}
+	}
+	return false
+}
+
+// Keep existing photo discovery, including symlinked photos. Video discovery
+// only accepts regular files for subsequent local probing.
+func candidate(entry os.DirEntry, kind models.MediaKind) bool {
+	return !entry.IsDir() && (kind != models.VideoKind || entry.Type().IsRegular()) && Matches(entry.Name(), kind)
+}
+
 // ScanRoot lists supported image files in the root of dir (non-recursive).
 // Files inside liked/, shortlisted/, posting/, sharing/, disliked/, posted/, and .sorta/ are ignored.
 // Leftover review/ or deleted/ dirs (legacy) are also skipped if present.
 func ScanRoot(dir string) ([]models.Photo, error) {
-	return scanDir(dir, "/photos/")
+	return ScanMedia(dir, "/photos/", models.PhotoKind)
 }
 
 // ScanBucketDir lists supported images in an absolute directory with the given URL prefix.
 func ScanBucketDir(dir, urlPrefix string) ([]models.Photo, error) {
-	return scanDir(dir, urlPrefix)
+	return ScanMedia(dir, urlPrefix, models.PhotoKind)
 }
 
 type timedPhoto struct {
@@ -60,10 +80,10 @@ type timedPhoto struct {
 	name    string
 	t       time.Time // sort key: EXIF capture time, else file mod time
 	takenAt string    // set only when EXIF/capture metadata is available
-	modTime time.Time
+	size    *int64
 }
 
-func scanDir(dir, urlPrefix string) ([]models.Photo, error) {
+func ScanMedia(dir, urlPrefix string, kind models.MediaKind) ([]models.Photo, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -74,47 +94,49 @@ func scanDir(dir, urlPrefix string) ([]models.Photo, error) {
 
 	items := make([]timedPhoto, 0, len(entries))
 	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
 		name := entry.Name()
-		if !IsSupportedImage(name) {
+		if !candidate(entry, kind) {
 			continue
 		}
 		tp := timedPhoto{name: name}
 		if info, err := entry.Info(); err == nil {
-			tp.modTime = info.ModTime()
+			tp.t = info.ModTime()
+			if kind == models.VideoKind {
+				size := info.Size()
+				tp.size = &size
+			}
 		}
 		items = append(items, tp)
 	}
 
-	workers := runtime.NumCPU()
-	if workers < 2 {
-		workers = 2
+	if kind == models.PhotoKind {
+		workers := runtime.NumCPU()
+		if workers < 2 {
+			workers = 2
+		}
+		if workers > 8 {
+			workers = 8
+		}
+		sem := make(chan struct{}, workers)
+		var wg sync.WaitGroup
+		for i := range items {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				path := filepath.Join(dir, items[i].name)
+				t, camera := exifmeta.CaptureInfo(path)
+				items[i].camera = camera
+				if !t.IsZero() {
+					items[i].t = t
+					items[i].takenAt = t.Format("2006-01-02 15:04:05")
+					return
+				}
+			}(i)
+		}
+		wg.Wait()
 	}
-	if workers > 8 {
-		workers = 8
-	}
-	sem := make(chan struct{}, workers)
-	var wg sync.WaitGroup
-	for i := range items {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			path := filepath.Join(dir, items[i].name)
-			t, camera := exifmeta.CaptureInfo(path)
-			items[i].camera = camera
-			if !t.IsZero() {
-				items[i].t = t
-				items[i].takenAt = t.Format("2006-01-02 15:04:05")
-				return
-			}
-			items[i].t = items[i].modTime
-		}(i)
-	}
-	wg.Wait()
 
 	sort.SliceStable(items, func(i, j int) bool {
 		a, b := items[i], items[j]
@@ -138,9 +160,13 @@ func scanDir(dir, urlPrefix string) ([]models.Photo, error) {
 	photos := make([]models.Photo, 0, len(items))
 	for _, it := range items {
 		p := models.Photo{
-			Camera: it.camera,
-			Name:   it.name,
-			URL:    urlPrefix + it.name,
+			Kind: kind, Camera: it.camera,
+			Name: it.name,
+			URL:  urlPrefix + it.name,
+		}
+		if kind == models.VideoKind {
+			p.URL = ""
+			p.Video = &models.VideoDetails{SizeBytes: it.size}
 		}
 		if it.takenAt != "" {
 			p.TakenAt = it.takenAt
@@ -153,6 +179,10 @@ func scanDir(dir, urlPrefix string) ([]models.Photo, error) {
 // ListImageNames lists supported image basenames in dir (non-recursive), no EXIF.
 // Faster than ScanRoot/ScanBucketDir when only paths are needed (e.g. preview warmup).
 func ListImageNames(dir string) ([]string, error) {
+	return ListNames(dir, models.PhotoKind)
+}
+
+func ListNames(dir string, kind models.MediaKind) ([]string, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -162,11 +192,8 @@ func ListImageNames(dir string) ([]string, error) {
 	}
 	names := make([]string, 0, len(entries))
 	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
 		name := entry.Name()
-		if IsSupportedImage(name) {
+		if candidate(entry, kind) {
 			names = append(names, name)
 		}
 	}
@@ -175,6 +202,10 @@ func ListImageNames(dir string) ([]string, error) {
 
 // CountInDir counts supported images directly inside dir (non-recursive).
 func CountInDir(dir string) (int, error) {
+	return CountMedia(dir, models.PhotoKind)
+}
+
+func CountMedia(dir string, kind models.MediaKind) (int, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -184,10 +215,7 @@ func CountInDir(dir string) (int, error) {
 	}
 	count := 0
 	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		if IsSupportedImage(entry.Name()) {
+		if candidate(entry, kind) {
 			count++
 		}
 	}

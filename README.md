@@ -1,12 +1,12 @@
 # Sorta
 
-Sorta is a keyboard-driven photo culling app that runs on your computer. Open a shoot, sort photos into folders, compare similar frames, and export your picks. The Go executable serves the React interface in your browser. No account, upload, or database is required.
+Sorta is a keyboard-driven photo and video culling app that runs on your computer. Open a shoot, sort photos into folders, compare similar frames, and export your picks. The Go executable serves the React interface in your browser. No account, upload, or database is required.
 
-**Classifying a photo moves the original file.** Starring it marks a favorite without moving it. Sending a photo to **Disliked** keeps it on disk.
+**Classifying a photo or video moves the original file.** Starring it marks a favorite without moving it. Sending a photo to **Disliked** keeps it on disk.
 
 ![Sorta Library showing ten liked photos grouped by Sony DSC-WX500 and ILCE-6400, with a Select All button beside each camera](docs/screenshots/library.jpg)
 
-[Quick start](#quick-start) · [Cull](#cull) · [Library](#library) · [Compare](#compare) · [Export](#export) · [Shortcuts](#keyboard-shortcuts) · [Development](#development)
+[Quick start](#quick-start) · [Videos](#videos) · [Cull](#cull) · [Library](#library) · [Compare](#compare) · [Export](#export) · [Shortcuts](#keyboard-shortcuts) · [Development](#development)
 
 ## Quick start
 
@@ -23,6 +23,26 @@ To switch shoots, click the **folder name** just left of the fullscreen button. 
 
 Each running process has one active folder shared by all its tabs. Switching restores the destination folder's saved session and favorites. **Undo history clears when you switch folders or restart Sorta.**
 
+## Videos
+
+Use the **Photos / Videos** switch in the header. Both modes use the same category folders and decision keys. Each remembers its own place and has its own undo history. Video Library shows a still from about 10% into each clip and its duration when available. Click the still to play the clip with the same controls as Cull. Select or drag clips just as you would photos. Press `Esc` to return to your selection. In Posting, a green tick opens the matching video edit read-only.
+
+When you enter **Videos**, Sorta checks the thumbnail cache and prepares missing stills for Unclassified and the five sorting folders. Choose **Browse anyway** to open your saved view immediately. Posted thumbnails load on demand. Thumbnail preparation never creates playback proxies.
+
+Clips loop and start muted by default. Press `Space` to play or pause, `M` for sound, `Shift` + an arrow key to seek five seconds, `[` or `]` to adjust speed, and `I` to see clip details. Use **Original → Proxy** for a lighter playback copy.
+
+Sorta lists MP4, MOV, M4V, MKV, AVI, WebM, MTS, M2TS and MXF files regardless of extension case. Playback depends on the codecs inside each file and your browser. A mixed folder remembers your last mode. Decisions, undo and reset apply to the active media type. Moving a video leaves same-named photo and RAW files alone. Compare, burst detection and export are photo-only.
+
+### Video setup and troubleshooting
+
+Browser-compatible originals can play and show Library stills without extra software. Sorta saves both browser-generated and FFmpeg thumbnails in the shoot’s `.sorta/cache/videos/thumbnail/` directory. Reopening Library, restarting Sorta, moving a clip or undoing a move reuses the saved still. Changing the source or clearing the cache prompts a fresh capture. For detailed metadata, wider codec support and proxies, install FFmpeg with FFprobe separately (on macOS with Homebrew, run `brew install ffmpeg`). Run `ffmpeg -version` and `ffprobe -version` in the terminal where you start Sorta. Restart Sorta after changing PATH. Check `GET /api/video/capabilities` for detected tools and encoders.
+
+- If autoplay is blocked, click **Play**. Cull and Library always try the original first. If the browser cannot decode it, Sorta automatically requests a cached or newly generated proxy. You can also choose **Original → Proxy**. Conversion requires a working decoder, libx264 and AAC for audio. Damaged clips may remain unplayable.
+- For missing posters, check for MJPEG support with `ffmpeg -encoders`. HDR previews require zscale and tonemap filters. Check originals for color accuracy and fine detail.
+- If conversion fails, check available disk space and folder write permissions before retrying. Sorta limits cached proxies to 4 GiB by default. In Videos, open **Library → Tools → Video cache…** to see usage and clear inactive previews. Active streams stay available. Visible posters may regenerate as you browse. Keep `.sorta/meta.json` for sessions and favorites.
+
+See [video processing](docs/video-processing.md) for cache management while Sorta is running and the full playback API.
+
 ## Cull
 
 Use **Cull** for a first pass through Unclassified. Browse with `←` and `→`, or press a decision key to move the current photo and advance. The counts on the buttons show how many photos are in each destination.
@@ -38,7 +58,11 @@ Use **Cull** for a first pass through Unclassified. Browse with `←` and `→`,
 | `T` | Shortlisted | `shortlisted/` |
 | `P` | Posting | `posting/` |
 
-A matching Sony `.ARW` file moves with its photo. **Posted** is a separate archive managed in your file manager. Sorta can display photos in `posted/` but doesn't move them into or out of it.
+A matching Sony `.ARW` file moves with its photo. If either name is taken, Sorta chooses a common suffix for both files, including on undo. An unpaired photo also gets a suffix if its stem would match an unrelated RAW in the destination.
+
+Undo checks the original and any recorded RAW against their filesystem identity, size and modification time. If a file is missing, changed or replaced, Sorta leaves the pair in place and continues with other items. The next Undo retries only the pending items. Restore the original files at their recorded locations before retrying.
+
+Use real category directories because Sorta refuses moves through linked buckets. **Posted** is a separate archive managed in your file manager. Sorta can display photos in `posted/` but doesn't move them into or out of it.
 
 Press `I` to see available EXIF details, including the camera, lens, exposure, and capture time. In Cull, the overlay closes when you advance.
 
@@ -69,7 +93,7 @@ To move photos, click a destination in the selection bar or drag the selection o
 
 Keep originals in `posting/` and save finished edits in `posted/`. Open **Posting** to see the pending count, progress bar, and percentage posted just above the camera groups. Switch between **All**, **Pending**, and **Posted**. A green tick at the bottom right of a thumbnail means Sorta found an edit. Hover over the tick to see its filename. Click the tick to compare the original on the left with the posted edit on the right. Double-click either photo to zoom, then drag to pan. Press `Esc` or click **Close** to return to your selection.
 
-Sorta compares supported image filenames, ignoring capitalization and the final extension. For example, `DSC001.JPG` matches `dsc001.png` but not `DSC001-Edit.jpg`. Multiple edits of one original count once. The separate **Posted** category shows every image in the archive.
+Sorta matches filenames within the active media type, ignoring capitalization and the final extension. For example, `DSC001.JPG` matches `dsc001.png` but not `DSC001-Edit.jpg`. Multiple edits of one original count once. The separate **Posted** category shows every image in the archive.
 
 Sorta checks again when you open Posting or return to the browser. Use the refresh button to check immediately. Matching only reads filenames and never moves files.
 
@@ -151,6 +175,12 @@ Open [localhost:5173](http://localhost:5173). Vite proxies `/api` and `/photos` 
 <summary>Local HTTP API</summary>
 
 Read `GET /api/config` first. Send its `directoryId` as the `X-Sorta-Directory` header on subsequent API calls. A stale ID returns `409 DIRECTORY_CHANGED`. Refresh the configuration and discard the old view before issuing further actions.
+
+For browsing, sessions, favorites, reveal, classification, undo and reset, append `?kind=video` to work with clips. Omitting `kind` defaults to `photo`. Other values return HTTP 400. Use `GET /api/session?startup=1` to resolve the initial mode and `PUT /api/session?kind=video&activate=1` to remember a switch. See the [video routes](docs/video-processing.md#request-flow) for range streaming, preparation, status and cache cleanup.
+
+Include `rev` from the video listing on single-clip action and move requests. For `POST /api/photos/move-bulk?kind=video`, include each clip’s `revision` with its `filename` and `from` bucket. Missing revisions return HTTP 400. A stale selection returns HTTP 409 before any files move. Changes detected during a batch appear in its per-file results. Photo requests keep their existing format.
+
+Undo returns HTTP 200 with `count` and `photos` for restored files. Check `failures` for pending entries with a filename, bucket and error code. Partial undo sets `success` to false. Successful mutations may omit `stats` if scanning fails after a move. Refresh counts with `GET /api/stats` and keep the move result.
 
 | Operation | Routes |
 | --- | --- |

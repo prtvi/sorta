@@ -3,15 +3,16 @@ import type { fetchPostingStatus } from './api'
 export type PostingStatus = Awaited<ReturnType<typeof fetchPostingStatus>>
 export type PostingFilter = 'all' | 'pending' | 'posted'
 
-export function PostedTick({ original, filename, onCompare }: {
+export function PostedTick({ original, filename, onCompare, video }: {
+  video?: boolean
   original: string
   filename?: string
   onCompare: (pair: { original: string; edited: string }) => void
 }) {
   if (!filename) return null
   return (
-    <button type="button" className="posted-tick" title={`Compare with Posted · ${filename}`}
-      aria-label={`Compare ${original} with posted edit ${filename}`}
+    <button type="button" className="posted-tick" title={video ? `Play posted edit · ${filename}` : `Compare with Posted · ${filename}`}
+      aria-label={video ? `Play posted edit ${filename}` : `Compare ${original} with posted edit ${filename}`}
       onKeyDown={e => {
         if (e.key === 'Enter' || e.key === ' ') e.stopPropagation()
       }}

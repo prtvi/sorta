@@ -22,7 +22,9 @@ import {
   setPhotoStarred,
   startPreviewWarmup,
   undoLast,
+  undoWarning,
   type Bucket,
+  type MediaKind,
   type BurstGroup,
   type ExifMetadata,
   type LibraryResponse,
@@ -43,7 +45,14 @@ import PreviewImg from './PreviewImg'
 import { areDirectoryPreviewsReady } from './previewWarm'
 import ZoomableImage from './ZoomableImage'
 
+import VideoPlayer, { type PlayerHandle } from './VideoPlayer'
+import { useVideoPosters, VideoPoster, videoDetails } from './VideoPoster'
+import { videoCache, type Clip } from './video'
+
 type Props = {
+  kind: MediaKind
+  proxyAvailable: boolean
+  libraryCache: Map<Bucket, LibraryResponse>
   active?: boolean
   /** Bumps when Cull/Compare moves files so a kept-alive Library can refresh. */
   libraryEpoch?: number
@@ -92,12 +101,10 @@ function exifLines(meta: ExifMetadata | null): string[] {
 const JUSTIFIED_GAP = 0.5
 const JUSTIFIED_ROW_HEIGHT = 190
 
-/** Survives LibraryView remounts when toggling Cull ↔ Library. */
-const libraryDataCache = new Map<Bucket, LibraryResponse>()
-
 type SearchHit = { photo: Photo; bucket: Bucket }
 
-function DeviceHeading({ name, names, expanded, onToggle, selected, onSelect, disabled }: {
+function DeviceHeading({ kind, name, names, expanded, onToggle, selected, onSelect, disabled }: {
+  kind: MediaKind
   name: string
   names: string[]
   expanded: boolean
@@ -118,7 +125,7 @@ function DeviceHeading({ name, names, expanded, onToggle, selected, onSelect, di
             <path d="m6 3 5 5-5 5" fill="none" stroke="currentColor" strokeWidth="1.8" />
           </svg>
           {name}
-          <span>{names.length.toLocaleString()} {names.length === 1 ? 'photo' : 'photos'}</span>
+          <span>{names.length.toLocaleString()} {kind}{names.length === 1 ? '' : 's'}</span>
         </button>
       </h3>
       <button type="button" className="device-select" disabled={disabled}
@@ -138,6 +145,9 @@ function matchPhotoName(name: string, query: string): boolean {
 }
 
 export default function LibraryView({
+  kind,
+  proxyAvailable,
+  libraryCache,
   active = true,
   libraryEpoch = 0,
   libraryTouch = 'all',
@@ -151,6 +161,12 @@ export default function LibraryView({
   fullscreen,
   onToggleFullscreen,
 }: Props) {
+  const video = kind === 'video'
+  const plural = video ? 'Videos' : 'Photos'
+  const player = useRef<PlayerHandle>(null)
+  const viewerDialog = useRef<HTMLDivElement>(null)
+  const [playerAttempt, setPlayerAttempt] = useState(0)
+  const [postedClip, setPostedClip] = useState<Photo | null>(null)
   const [bucket, setBucket] = useState<Bucket>(
     libraryBuckets.includes(initialBucket) ? initialBucket : 'root',
   )
@@ -171,7 +187,13 @@ export default function LibraryView({
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set())
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [editPair, setEditPair] = useState<{ original: string; edited: string } | null>(null)
-  const [viewer, setViewer] = useState<Photo | null>(null)
+  const [item, setViewer] = useState<Photo | null>(null)
+  const viewer = postedClip ?? item
+  const viewerBucket = postedClip ? 'posted' : bucket
+  const closeViewer = useCallback(() => {
+    setPostedClip(null)
+    setViewer(null)
+  }, [])
   const [showExif, setShowExif] = useState(false)
   const [exif, setExif] = useState<ExifMetadata | null>(null)
   const [starred, setStarred] = useState<Set<string>>(() => new Set())
@@ -202,8 +224,17 @@ export default function LibraryView({
   const [searchExpanding, setSearchExpanding] = useState(false)
   const lastClickRef = useRef<number>(-1)
   const shownAt = useRef(Date.now())
-  const cacheRef = useRef<Map<Bucket, LibraryResponse>>(libraryDataCache)
+  const cacheRef = useRef(libraryCache)
   const loadGen = useRef(0)
+  const requests = useRef<AbortController | null>(null)
+  useEffect(() => {
+    const controller = new AbortController()
+    requests.current = controller
+    return () => {
+      loadGen.current++
+      controller.abort()
+    }
+  }, [])
   const activeRef = useRef(active)
   activeRef.current = active
   const toolsMenuRef = useRef<HTMLDivElement>(null)
@@ -212,6 +243,37 @@ export default function LibraryView({
   const justifiedRef = useRef<HTMLDivElement | null>(null)
   const [aspectRatios, setAspectRatios] = useState<Map<string, number>>(() => new Map())
   const [containerWidth, setContainerWidth] = useState(0)
+  const libraryRoot = useRef<HTMLElement>(null)
+  const [retryMove, setRetryMove] = useState<{ from: Bucket; name: string; revision?: string; to: Bucket } | null>(null)
+  const [cacheBusy, setCacheBusy] = useState(false)
+  const [clearedBucket, setClearedBucket] = useState<Bucket | null>(null)
+  const [favoritesEpoch, setFavoritesEpoch] = useState(0)
+  const { statuses: posters, markCached } = useVideoPosters(video && active && !cacheBusy, bucket, photos, searchAllHits, justifiedRef, libraryRoot, clearedBucket !== bucket)
+
+  async function manageVideoCache() {
+    setToolsOpen(false)
+    setCacheBusy(true)
+    try {
+      const usage = await videoCache()
+      const summary = [
+        'Video cache · ' + formatDirSize(usage.bytes),
+        'Proxies · ' + formatDirSize(usage.proxyBytes) + ' of ' + formatDirSize(usage.budget),
+        'Posters and metadata · ' + formatDirSize(usage.bytes - usage.proxyBytes),
+        'In use · ' + formatDirSize(usage.activeBytes),
+        '',
+        'Clear inactive video previews? Originals, photo previews, favorites and active streams are preserved. Previews may regenerate while browsing.',
+      ]
+      if (!window.confirm(summary.join('\n'))) return
+      const remaining = await videoCache(true)
+      setClearedBucket(bucket)
+      onToast('Video cache cleared · ' + formatDirSize(remaining.bytes) + ' remaining', 'neutral')
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : 'Video cache unavailable', 'error')
+    } finally {
+      setCacheBusy(false)
+    }
+  }
+  const media = useMemo(() => video ? photos.map(p => videoDetails(p, posters)) : photos, [photos, posters, video])
 
   const statusFiltered = bucket === 'posting' && postingFilter !== 'all'
   const matchesStatus = useCallback((name: string) => {
@@ -236,10 +298,10 @@ export default function LibraryView({
   )
 
   const refreshCounts = useCallback(async () => {
-    const s = await fetchStats()
+    const s = await fetchStats(kind)
     applyCountsFromStats(s.filesystem)
     onStats(s.filesystem, s.session)
-  }, [onStats, applyCountsFromStats])
+  }, [onStats, applyCountsFromStats, kind])
 
   const applyLibraryData = useCallback(
     (b: Bucket, data: LibraryResponse, focusName?: string) => {
@@ -271,10 +333,10 @@ export default function LibraryView({
         if (i >= 0) idx = i
       }
       setFocused(idx)
-      if (list[idx]) onSession(b, list[idx].name)
+      if (list[idx] || video) onSession(b, list[idx]?.name ?? '')
       if (data.stats) applyCountsFromStats(data.stats)
     },
-    [onSession, applyCountsFromStats, starredOnly, starred, bucket, collapsed, statusFiltered, matchesStatus],
+    [onSession, applyCountsFromStats, starredOnly, starred, bucket, collapsed, statusFiltered, matchesStatus, video],
   )
 
   const invalidateCache = useCallback((...buckets: Bucket[]) => {
@@ -304,7 +366,7 @@ export default function LibraryView({
         return
       }
 
-      if (!opts?.force) {
+      if (!opts?.force || b !== bucket) {
         // Switching tabs without cache — clear stale grid so we never show the
         // previous bucket's photos (or a false "No photos") under the new label.
         setPhotos([])
@@ -319,7 +381,7 @@ export default function LibraryView({
       }
 
       try {
-        const data = await fetchLibrary(b)
+        const data = await fetchLibrary(b, kind, requests.current?.signal)
         if (gen !== loadGen.current) return
         cacheRef.current.set(b, data)
         applyLibraryData(b, data, focusName)
@@ -339,7 +401,7 @@ export default function LibraryView({
         }
         // Quietly retry missing/failed previews for this bucket (no gate).
         // Posted is excluded from boot warmup; tiles also retry via PreviewImg.
-        if (data.photos.length > 0 && (!areDirectoryPreviewsReady() || b === 'posted')) {
+        if (!video && data.photos.length > 0 && (!areDirectoryPreviewsReady() || b === 'posted')) {
           void startPreviewWarmup(b, 'both').catch(() => {})
         }
       } catch (e) {
@@ -348,12 +410,12 @@ export default function LibraryView({
         onToast(e instanceof Error ? e.message : 'Could not load library', 'error')
       }
     },
-    [applyLibraryData, applyCountsFromStats, onToast, onStats, refreshCounts],
+    [applyLibraryData, applyCountsFromStats, onToast, onStats, refreshCounts, kind, video, bucket],
   )
 
   useEffect(() => {
     // Hydrate instantly from session cache before any network.
-    const cached = libraryDataCache.get(bucket)
+    const cached = cacheRef.current.get(bucket)
     if (cached) {
       applyLibraryData(bucket, cached, initialPhoto)
       setListLoading(false)
@@ -361,11 +423,18 @@ export default function LibraryView({
     void loadBucket(bucket, initialPhoto).catch((e) =>
       onToast(e instanceof Error ? e.message : 'Could not load library', 'error'),
     )
-    void fetchFavorites()
-      .then((fav) => setStarred(new Set(fav.names ?? [])))
-      .catch(() => {})
+
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  useEffect(() => {
+    if (!active) return
+    let disposed = false
+    void fetchFavorites(kind).then(fav => {
+      if (!disposed) setStarred(new Set(fav.names))
+    }).catch(() => {})
+    return () => { disposed = true }
+  }, [active, kind, favoritesEpoch])
 
   const seenEpoch = useRef(libraryEpoch)
   useEffect(() => {
@@ -373,8 +442,8 @@ export default function LibraryView({
     if (seenEpoch.current === libraryEpoch) return
     seenEpoch.current = libraryEpoch
     if (libraryEpoch === 0) return
-    // Cull/Compare/undo changed files — drop only touched caches, reload if viewing one.
-    if (libraryTouch === 'all') {
+    // Several video decisions may have touched different destinations while hidden.
+    if (video || libraryTouch === 'all') {
       invalidateCache()
       void loadBucket(bucket, undefined, { force: true })
       return
@@ -383,7 +452,7 @@ export default function LibraryView({
     if (libraryTouch.includes(bucket)) {
       void loadBucket(bucket, undefined, { force: true })
     }
-  }, [active, libraryEpoch, libraryTouch, bucket, loadBucket, invalidateCache])
+  }, [active, libraryEpoch, libraryTouch, bucket, loadBucket, invalidateCache, video])
 
   const seenJump = useRef(jumpToken)
   useEffect(() => {
@@ -413,7 +482,7 @@ export default function LibraryView({
         return n
       })
       try {
-        await setPhotoStarred(name, next)
+        await setPhotoStarred(name, next, kind)
       } catch (e) {
         setStarred((prev) => {
           const n = new Set(prev)
@@ -426,12 +495,12 @@ export default function LibraryView({
         setStarBusy(false)
       }
     },
-    [starred, starredOnly, starBusy, onToast],
+    [starred, starredOnly, starBusy, onToast, kind],
   )
 
   const statusPhotos = useMemo(
-    () => statusFiltered ? photos.filter(p => matchesStatus(p.name)) : photos,
-    [photos, statusFiltered, matchesStatus],
+    () => statusFiltered ? media.filter(p => matchesStatus(p.name)) : media,
+    [media, statusFiltered, matchesStatus],
   )
   const { sections, visibleBursts, visiblePhotos } = useMemo(
     () => deviceLayout(starredOnly ? statusPhotos.filter(p => starred.has(p.name)) : statusPhotos, bursts, collapsed),
@@ -458,8 +527,8 @@ export default function LibraryView({
     const hits = (searchHits ?? []).filter(({ photo, bucket: source }) =>
       (!starredOnly || starred.has(photo.name)) && (source !== 'posting' || matchesStatus(photo.name)),
     )
-    return groupByDevice(hits, h => h.photo)
-  }, [searchHits, starredOnly, starred, matchesStatus])
+    return groupByDevice(video && searchExpanded ? hits.map(h => ({ ...h, photo: videoDetails(h.photo, posters) })) : hits, h => h.photo)
+  }, [searchHits, starredOnly, starred, matchesStatus, posters, video, searchExpanded])
   const displaySearchHits = useMemo(() => searchGroups.flatMap(group => group.items), [searchGroups])
   const selectAllPhotos = useMemo(
     () => searchActive ? searchGroups.flatMap(g => collapsed.has(g.key) ? [] : g.items.map(hit => hit.photo)) : visiblePhotos,
@@ -501,7 +570,7 @@ export default function LibraryView({
         libraryBuckets.map(async (b) => {
           let data = cacheRef.current.get(b)
           if (!data) {
-            data = await fetchLibrary(b)
+            data = await fetchLibrary(b, kind, requests.current?.signal)
             cacheRef.current.set(b, data)
           }
           for (const photo of data.photos) {
@@ -522,11 +591,11 @@ export default function LibraryView({
     } finally {
       setSearchExpanding(false)
     }
-  }, [searchQuery, onToast])
+  }, [searchQuery, onToast, kind])
 
   const openSearchHit = useCallback(
     async (hit: SearchHit) => {
-      closeSearch()
+      if (!video || hit.bucket !== bucket) closeSearch()
       if (hit.bucket !== bucket) {
         await loadBucket(hit.bucket, hit.photo.name)
       } else {
@@ -536,7 +605,7 @@ export default function LibraryView({
       setViewer(hit.photo)
       shownAt.current = Date.now()
     },
-    [closeSearch, bucket, loadBucket, visiblePhotos],
+    [closeSearch, bucket, loadBucket, visiblePhotos, video],
   )
 
   useEffect(() => {
@@ -564,6 +633,19 @@ export default function LibraryView({
   }, [searchActive, searchQuery, searchExpanded])
 
   const pendingFocusName = useRef<string | null>(null)
+  // A newly discovered camera can move a clip out of Unknown device.
+  const previousGrid = useRef({ posters, visiblePhotos, bucket })
+  useEffect(() => {
+    const prev = previousGrid.current
+    previousGrid.current = { posters, visiblePhotos, bucket }
+    if (video && prev.bucket === bucket && prev.posters !== posters && !pendingFocusName.current) {
+      const name = item?.name ?? prev.visiblePhotos[focused]?.name
+      if (name && name !== visiblePhotos[focused]?.name) {
+        pendingFocusName.current = name
+        lastClickRef.current = -1
+      }
+    }
+  }, [posters, visiblePhotos, bucket, focused, item, video])
   const changePostingFilter = (next: PostingFilter) => {
     if (postingFilter === next) return
     pendingFocusName.current = visiblePhotos[focused]?.name ?? null
@@ -584,6 +666,7 @@ export default function LibraryView({
         void loadBucket('posting', undefined, { force: true })
       }
     }
+    if (video && postedClip && ![...next.files.values()].includes(postedClip.name)) setPostedClip(null)
     if (posting && next.postedCount === posting.postedCount && next.files.size === posting.files.size &&
         [...next.files].every(([name, match]) => posting.files.get(name) === match)) return
     if (statusFiltered) {
@@ -592,7 +675,7 @@ export default function LibraryView({
       const stillVisible = (name: string) => next.files.has(name) &&
         Boolean(next.files.get(name)) === (postingFilter === 'posted')
       setSelected(prev => new Set([...prev].filter(stillVisible)))
-      if (viewer && !stillVisible(viewer.name)) setViewer(null)
+      if (item && !stillVisible(item.name)) setViewer(null)
       if (confirm?.names.some(name => !stillVisible(name))) setConfirm(null)
       if (!exporting && exportNames?.some(name => !stillVisible(name))) setExportOpen(false)
     }
@@ -608,7 +691,7 @@ export default function LibraryView({
       const { signal } = request
       setCheckingPosting(true)
       try {
-        const next = await fetchPostingStatus(signal)
+        const next = await fetchPostingStatus(signal, kind)
         if (!signal.aborted) applyPostingStatus(next)
       } catch {
         if (signal.aborted) return
@@ -624,7 +707,7 @@ export default function LibraryView({
       request?.abort()
       window.removeEventListener('focus', refresh)
     }
-  }, [active, bucket, counts.posting, libraryEpoch, refreshToken])
+  }, [active, bucket, counts.posting, libraryEpoch, refreshToken, kind])
 
   const togglingGroup = useRef(false)
   const toggleGroup = (key: string) => {
@@ -661,7 +744,7 @@ export default function LibraryView({
   }, [visiblePhotos])
 
   useEffect(() => {
-    if (!viewer || !starredOnly) return
+    if (postedClip || !viewer || !starredOnly) return
     if (starred.has(viewer.name)) return
     const next = visiblePhotos[0] ?? null
     setViewer(next)
@@ -669,19 +752,22 @@ export default function LibraryView({
   }, [viewer, starredOnly, starred, visiblePhotos])
 
   useEffect(() => {
-    if (!active) return
+    if (!active || listLoading) return
     const p = visiblePhotos[focused]
     if (p) onSession(bucket, p.name)
-  }, [active, visiblePhotos, focused, bucket, onSession])
+    else if (video && photos.length === 0) onSession(bucket, '')
+  }, [active, visiblePhotos, focused, bucket, onSession, video, listLoading, photos.length])
 
   useEffect(() => {
     if (togglingGroup.current) {
       togglingGroup.current = false
       return
     }
+    // Incoming video details must not scroll the grid back to the focused item.
+    if (video) return
     if (viewer || document.activeElement?.closest('.device-heading')) return
     focusedTileRef.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-  }, [focused, visiblePhotos, viewer])
+  }, [focused, visiblePhotos, viewer, video])
 
   const selectedList = useMemo(
     () => visiblePhotos.filter((p) => selected.has(p.name)),
@@ -719,23 +805,27 @@ export default function LibraryView({
     [viewer, visiblePhotos, bursts, starredOnly, starred, collapsed, matchesStatus],
   )
 
+  useEffect(() => { setRetryMove(null) }, [bucket, viewer?.name, active])
+
   const doMove = useCallback(
     async (names: string[], to: Bucket) => {
-      if (names.length === 0 || to === bucket || busyRef.current) return
+      if (names.length === 0 || to === bucket || busyRef.current || postedClip) return
       if (!bucketAllowsMoves(bucket) || !bucketAllowsMoves(to)) {
         onToast(POSTED_READONLY_MSG, 'neutral')
         return
       }
       busyRef.current = true
       setBusy(true)
+      player.current?.stop()
+      setRetryMove(null)
       try {
         if (names.length === 1) {
-          const res = await movePhoto(names[0], bucket, to, Date.now() - shownAt.current)
+          const revision = video ? media.find(p => p.name === names[0])?.revision : undefined
+          const res = await movePhoto(names[0], bucket, to, Date.now() - shownAt.current, kind, revision)
+          if (res.destination && res.destination !== names[0]) setFavoritesEpoch(n => n + 1)
           const removed = new Set(names)
-          setPhotos((prev) => {
-            advanceViewerAfterRemove(prev, removed)
-            return prev.filter((p) => p.name !== names[0])
-          })
+          advanceViewerAfterRemove(media, removed)
+          setPhotos(prev => prev.filter(p => !removed.has(p.name)))
           setBursts((prev) => pruneBursts(prev, removed))
           setSelected((prev) => {
             const n = new Set(prev)
@@ -743,6 +833,7 @@ export default function LibraryView({
             return n
           })
           invalidateCache(bucket, to)
+          if (!res.stats) void refreshCounts().catch(() => {})
           if (res.stats) {
             applyCountsFromStats(res.stats)
             onStats(res.stats, {
@@ -755,18 +846,19 @@ export default function LibraryView({
             })
           }
         } else {
+          const revisions = video ? new Map(media.map(p => [p.name, p.revision])) : undefined
           const res = await movePhotosBulk(
-            names.map((filename) => ({ filename, from: bucket })),
-            to,
+            names.map(filename => ({ filename, from: bucket, revision: revisions?.get(filename) })),
+            to, kind,
           )
+          if (res.results.some(r => r.success && r.destination && r.destination !== r.filename)) setFavoritesEpoch(n => n + 1)
           const ok = new Set(res.results.filter((r) => r.success).map((r) => r.filename))
-          setPhotos((prev) => {
-            advanceViewerAfterRemove(prev, ok)
-            return prev.filter((p) => !ok.has(p.name))
-          })
+          advanceViewerAfterRemove(media, ok)
+          setPhotos(prev => prev.filter(p => !ok.has(p.name)))
           setBursts((prev) => pruneBursts(prev, ok))
           setSelected(new Set())
           invalidateCache(bucket, to)
+          if (!res.stats) void refreshCounts().catch(() => {})
           if (res.stats) {
             applyCountsFromStats(res.stats)
             onStats(res.stats, {
@@ -778,14 +870,22 @@ export default function LibraryView({
               avg_decision_seconds: 0,
             })
           }
+          if (res.results.some(r => r.error === 'CLIP_CHANGED')) {
+            await loadBucket(bucket, undefined, { force: true })
+          }
           if (res.failedCount > 0) {
             onToast(`Moved ${res.movedCount}. ${res.failedCount} could not be moved.`, 'error')
           } else {
-            onToast(`Moved ${res.movedCount} photos to ${bucketLabel(to)}`, toastToneForBucket(to))
+            onToast(`Moved ${res.movedCount} ${kind}s to ${bucketLabel(to)}`, toastToneForBucket(to))
           }
         }
         shownAt.current = Date.now()
       } catch (e) {
+        if (video) {
+          setPlayerAttempt(n => n + 1)
+          if (names.length > 1) await loadBucket(bucket, undefined, { force: true })
+          if (names.length === 1) setRetryMove({ from: bucket, name: names[0], revision: media.find(p => p.name === names[0])?.revision, to })
+        }
         onToast(e instanceof Error ? e.message : 'Move failed', 'error')
       } finally {
         busyRef.current = false
@@ -793,7 +893,7 @@ export default function LibraryView({
         setConfirm(null)
       }
     },
-    [bucket, advanceViewerAfterRemove, applyCountsFromStats, onStats, onToast, invalidateCache],
+    [bucket, loadBucket, advanceViewerAfterRemove, applyCountsFromStats, onStats, onToast, refreshCounts, invalidateCache, video, kind, postedClip, media],
   )
 
   const requestMove = useCallback(
@@ -824,14 +924,19 @@ export default function LibraryView({
     if (busyRef.current) return
     busyRef.current = true
     setBusy(true)
+    player.current?.stop()
     let restore: UndoPhoto | undefined
     try {
-      const res = await undoLast()
-      if (!res.success) {
+      const res = await undoLast(kind)
+      const warning = undoWarning(res)
+      if (!res.success && !warning) {
+        if (video) setPlayerAttempt(n => n + 1)
         onToast('Nothing to undo', 'neutral')
         return
       }
       invalidateCache()
+      setFavoritesEpoch(n => n + 1)
+      if (!res.stats) void refreshCounts().catch(() => {})
       if (res.stats) {
         applyCountsFromStats(res.stats)
         onStats(res.stats, {
@@ -843,11 +948,20 @@ export default function LibraryView({
           avg_decision_seconds: 0,
         })
       }
+      if (warning) {
+        closeViewer()
+        closeSearch()
+        setRefreshToken(n => n + 1)
+        await loadBucket(bucket, res.photos?.find(p => p.bucket === bucket)?.name, { force: true })
+        onToast(warning, 'error')
+        return
+      }
       const restored = res.photos ?? []
       restore =
         (res.photo ? restored.find((p) => p.name === res.photo) : undefined) ?? restored[0]
-      onToast(res.count && res.count > 1 ? `Undid ${res.count} photos` : 'Undone', 'neutral')
+      onToast(res.count && res.count > 1 ? `Undid ${res.count} ${kind}s` : 'Undone', 'neutral')
     } catch (e) {
+      if (video) setPlayerAttempt(n => n + 1)
       onToast(e instanceof Error ? e.message : 'Undo failed', 'error')
     } finally {
       busyRef.current = false
@@ -859,12 +973,20 @@ export default function LibraryView({
       return
     }
 
+    if (video) {
+      const reopen = Boolean(viewer)
+      closeViewer()
+      await loadBucket(restore.bucket, restore.name, { force: true })
+      const restoredClip = cacheRef.current.get(restore.bucket)?.photos.find(p => p.name === restore?.name)
+      if (reopen && restoredClip && activeRef.current) setViewer(restoredClip)
+      return
+    }
     // Reload the bucket the photo returned to, then reopen it in the viewer.
     await loadBucket(restore.bucket, restore.name, { force: true })
     const bust = restore.url.includes('?') ? '&' : '?'
     setViewer({ name: restore.name, url: `${restore.url}${bust}u=${Date.now()}` })
     shownAt.current = Date.now()
-  }, [bucket, loadBucket, onToast, onStats, applyCountsFromStats, invalidateCache])
+  }, [bucket, loadBucket, onToast, onStats, applyCountsFromStats, refreshCounts, invalidateCache, viewer, video, kind, closeViewer, closeSearch])
 
   const exportPhotoCount = exportNames?.length ?? photos.length
 
@@ -949,7 +1071,7 @@ export default function LibraryView({
       try {
         let data = cacheRef.current.get(b)
         if (!data) {
-          data = await fetchLibrary(b)
+          data = await fetchLibrary(b, kind, requests.current?.signal)
           cacheRef.current.set(b, data)
         }
         downloadFileList(
@@ -958,7 +1080,9 @@ export default function LibraryView({
           false,
         )
       } catch (e) {
-        onToast(e instanceof Error ? e.message : 'Could not export file list', 'error')
+        if (!(e instanceof DOMException && e.name === 'AbortError')) {
+          onToast(e instanceof Error ? e.message : 'Could not export file list', 'error')
+        }
       }
     },
     [downloadFileList, onToast],
@@ -978,9 +1102,11 @@ export default function LibraryView({
     busyRef.current = true
     setBusy(true)
     try {
-      const res = await resetToUnclassified()
+      const res = await resetToUnclassified(kind)
       setResetOpen(false)
       invalidateCache()
+      setFavoritesEpoch(n => n + 1)
+      if (!res.stats) void refreshCounts().catch(() => {})
       if (res.stats) {
         applyCountsFromStats(res.stats)
         onStats(res.stats, {
@@ -997,7 +1123,7 @@ export default function LibraryView({
       } else if (res.movedCount === 0) {
         onToast('Nothing to move — already all unclassified', 'neutral')
       } else {
-        onToast(`Moved ${res.movedCount} photos to Unclassified`, 'root')
+        onToast(`Moved ${res.movedCount} ${kind}s to Unclassified`, 'root')
       }
     } catch (e) {
       onToast(e instanceof Error ? e.message : 'Reset failed', 'error')
@@ -1006,7 +1132,7 @@ export default function LibraryView({
       setBusy(false)
     }
     void loadBucket('root', undefined, { force: true })
-  }, [invalidateCache, loadBucket, onToast, onStats, applyCountsFromStats])
+  }, [invalidateCache, loadBucket, onToast, onStats, applyCountsFromStats, refreshCounts, kind])
 
   const runDetectBursts = useCallback(async () => {
     if (detecting || photos.length === 0) return
@@ -1044,7 +1170,9 @@ export default function LibraryView({
         setBursts((prev) => prev.filter((g) => !g.photos.some((p) => moved.has(p.name))))
         setSelected(new Set())
         invalidateCache()
+        setFavoritesEpoch(n => n + 1)
         onToast(`Kept ${keepName} · discarded ${Math.max(0, res.moved.length - 1)}`, 'liked')
+        if (!res.stats) void refreshCounts().catch(() => {})
         if (res.stats) {
           applyCountsFromStats(res.stats)
           onStats(res.stats, {
@@ -1063,7 +1191,7 @@ export default function LibraryView({
         setBusy(false)
       }
     },
-    [bucket, detecting, advanceViewerAfterRemove, applyCountsFromStats, onStats, onToast, invalidateCache],
+    [bucket, detecting, advanceViewerAfterRemove, applyCountsFromStats, onStats, onToast, refreshCounts, invalidateCache],
   )
 
   const toggleSelect = (name: string) => {
@@ -1104,10 +1232,12 @@ export default function LibraryView({
   const grids = useMemo(() => sections.map(section => {
     const items = section.singles.map(p => ({
       name: p.name,
-      aspectRatio: aspectRatios.get(p.name) ?? 1,
+      aspectRatio: video
+        ? (p.video?.width && p.video.height ? p.video.width / p.video.height : aspectRatios.get(p.revision ?? '') ?? 16 / 9)
+        : aspectRatios.get(p.name) ?? 1,
     }))
     return { ...section, rows: packJustifiedRows(items, containerWidth, JUSTIFIED_ROW_HEIGHT, JUSTIFIED_GAP) }
-  }), [sections, aspectRatios, containerWidth])
+  }), [sections, aspectRatios, containerWidth, video])
 
   const photoIndexByName = useMemo(
     () => new Map(visiblePhotos.map((p, i) => [p.name, i])),
@@ -1175,7 +1305,8 @@ export default function LibraryView({
   useEffect(() => {
     setShowExif(false)
     setExif(null)
-  }, [viewer?.name])
+    if (video && viewer) viewerDialog.current?.focus({ preventScroll: true })
+  }, [viewer, video])
 
   useEffect(() => {
     if (!toolsOpen) {
@@ -1192,7 +1323,7 @@ export default function LibraryView({
   }, [toolsOpen])
 
   useEffect(() => {
-    if (!viewer || !showExif) {
+    if (video || !viewer || !showExif) {
       if (!showExif) setExif(null)
       return
     }
@@ -1207,16 +1338,16 @@ export default function LibraryView({
     return () => {
       cancelled = true
     }
-  }, [viewer, showExif, bucket])
+  }, [viewer, showExif, bucket, video])
 
   const revealInFinder = useCallback(() => {
     if (!viewer) return
-    void revealPhoto(viewer.name, bucket)
+    void revealPhoto(viewer.name, viewerBucket, kind)
       .then(() => onToast('Shown in Finder', 'neutral'))
       .catch((err: unknown) =>
         onToast(err instanceof Error ? err.message : 'Could not show in Finder', 'error'),
       )
-  }, [viewer, bucket, onToast])
+  }, [viewer, viewerBucket, kind, onToast])
 
   const navigateViewer = useCallback(
     (delta: -1 | 1) => {
@@ -1247,6 +1378,13 @@ export default function LibraryView({
   useKeyboard(
     (e) => {
       if (!activeRef.current || editPair) return
+      if (video) {
+        if (busyRef.current || starBusy || e.defaultPrevented || e.altKey) return
+        if ((e.ctrlKey || e.metaKey) && !['a', 'z'].includes(e.key.toLowerCase())) return
+        if (e.repeat && !['ArrowLeft', 'ArrowRight'].includes(e.key)) { e.preventDefault(); return }
+        if (e.target instanceof HTMLElement && e.target.closest('button') && [' ', 'Enter'].includes(e.key)) return
+        if (viewer && player.current?.shortcut(e.key.toLowerCase(), e.shiftKey)) { e.preventDefault(); return }
+      }
       if (detecting) return
       if (confirm) {
         if (e.key === 'Escape') {
@@ -1277,7 +1415,7 @@ export default function LibraryView({
         return
       }
       if (viewer) {
-        if (searchOpen) closeSearch()
+        if (searchOpen && !video) closeSearch()
         if (e.key === 'i' || e.key === 'I') {
           e.preventDefault()
           setShowExif((p) => !p)
@@ -1288,14 +1426,14 @@ export default function LibraryView({
           revealInFinder()
           return
         }
-        if (e.key === '*') {
+        if (e.key === '*' && !postedClip) {
           e.preventDefault()
           void toggleStar(viewer.name)
           return
         }
         if (e.key === 'Escape') {
           e.preventDefault()
-          setViewer(null)
+          closeViewer()
           return
         }
         if (e.key === 'f' || e.key === 'F') {
@@ -1303,6 +1441,7 @@ export default function LibraryView({
           onToggleFullscreen()
           return
         }
+        if (postedClip) return
         if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
           e.preventDefault()
           navigateViewer(e.key === 'ArrowRight' ? 1 : -1)
@@ -1402,16 +1541,16 @@ export default function LibraryView({
         setSelected(new Set(visiblePhotos.map((p) => p.name)))
       }
     },
-    [visiblePhotos, visibleBursts, focused, viewer, editPair, confirm, toolsOpen, exportOpen, exporting, resetOpen, busy, detecting, bucket, searchOpen, closeSearch, requestMove, runUndo, onToggleFullscreen, revealInFinder, toggleStar, navigateViewer],
+    [video, starBusy, postedClip, closeViewer, visiblePhotos, visibleBursts, focused, viewer, editPair, confirm, toolsOpen, exportOpen, exporting, resetOpen, busy, detecting, bucket, searchOpen, closeSearch, requestMove, runUndo, onToggleFullscreen, revealInFinder, toggleStar, navigateViewer],
   )
 
   const onDragStart = (e: React.DragEvent, name: string) => {
-    if (!bucketAllowsMoves(bucket)) {
+    if (!bucketAllowsMoves(bucket) || searchExpanded) {
       e.preventDefault()
       return
     }
     const names = selected.has(name) && selected.size > 0 ? [...selected] : [name]
-    e.dataTransfer.setData('application/x-sorta-photos', JSON.stringify(names))
+    e.dataTransfer.setData(`application/x-sorta-${kind}s`, JSON.stringify(names))
     e.dataTransfer.effectAllowed = 'move'
   }
 
@@ -1420,8 +1559,8 @@ export default function LibraryView({
     setDragOver(null)
     if (!bucketAllowsMoves(bucket) || !bucketAllowsMoves(to)) return
     try {
-      const names = JSON.parse(e.dataTransfer.getData('application/x-sorta-photos')) as string[]
-      if (!Array.isArray(names) || names.length === 0) return
+      const names = JSON.parse(e.dataTransfer.getData(`application/x-sorta-${kind}s`)) as string[]
+      if (!Array.isArray(names) || names.length === 0 || searchExpanded || !names.every(name => photoIndexByName.has(name))) return
       if (names.length > 1) setConfirm({ to, names })
       else void doMove(names, to)
     } catch {
@@ -1429,11 +1568,37 @@ export default function LibraryView({
     }
   }
 
-  const compareReady = selectedList.length >= 2 && selectedList.length <= 4
+  const openEdit = async (pair: { original: string; edited: string }) => {
+    if (!video) { setEditPair(pair); return }
+    const signal = requests.current?.signal
+    const generation = loadGen.current
+    try {
+      // Posted is managed externally and can change between refresh and click.
+      const data = await fetchLibrary('posted', kind, signal)
+      if (signal?.aborted || generation !== loadGen.current || !activeRef.current) return
+      const clip = data.photos.find(p => p.name === pair.edited)
+      if (!clip) throw new Error('Edit no longer available')
+      setPostedClip(clip)
+    } catch {
+      if (!signal?.aborted) {
+        setRefreshToken(n => n + 1)
+        onToast('Could not open the posted video. Refreshing status.', 'error')
+      }
+    }
+  }
+
+  const compareReady = !video && selectedList.length >= 2 && selectedList.length <= 4
   const viewerBurst = viewer ? burstContaining(visibleBursts, viewer.name) : undefined
   const viewerBurstIndex = viewerBurst
     ? viewerBurst.photos.findIndex((p) => p.name === viewer!.name)
     : -1
+  const retryButton = video && retryMove && !postedClip && retryMove.from === bucket &&
+    (!viewer || viewer.name === retryMove.name) &&
+    photos.some(p => p.name === retryMove.name && p.revision === retryMove.revision) ? (
+      <button className="btn btn--neutral" disabled={busy} onClick={() => void doMove([retryMove.name], retryMove.to)}>
+        Retry moving {retryMove.name} to {bucketLabel(retryMove.to)}
+      </button>
+    ) : null
   const viewerCanPrev = viewerBurst
     ? viewerBurstIndex > 0
     : focused > 0
@@ -1441,15 +1606,15 @@ export default function LibraryView({
     ? viewerBurstIndex >= 0 && viewerBurstIndex < viewerBurst.photos.length - 1
     : focused < visiblePhotos.length - 1
   return (
-    <div className={`library${fullscreen ? ' library--fs' : ''}`}>
-      <section className="library-main">
+    <div className={`library${video ? ' library--video' : ''}${fullscreen ? ' library--fs' : ''}`}>
+      <section className="library-main" ref={libraryRoot}>
         <div className="category-cards">
           {libraryBuckets.map((b) => (
             <button
               key={b}
               type="button"
               className={`category-card category-card--${b}${bucket === b ? ' category-card--active' : ''}${dragOver === b ? ' category-card--drag' : ''}`}
-              disabled={detecting}
+              disabled={detecting || busy}
               title={
                 b === 'posted'
                   ? 'Posted — Finder-managed archive of finals already posted'
@@ -1484,7 +1649,7 @@ export default function LibraryView({
                 : starredOnly || statusFiltered
                   ? `${visiblePhotos.length} of ${photos.length}`
                   : photos.length}
-              {dirSizeBytes !== null ? ` · ${formatDirSize(dirSizeBytes)}` : ''}
+              {dirSizeBytes !== null && <span title="Folder size including other media and sidecars"> · {formatDirSize(dirSizeBytes)}</span>}
               {visibleBursts.length > 0
                 ? ` · ${visibleBursts.length} burst${visibleBursts.length === 1 ? '' : 's'}`
                 : ''}
@@ -1497,9 +1662,9 @@ export default function LibraryView({
               disabled={detecting || (photos.length > 0 && starredInBucket === 0 && !starredOnly)}
               title={
                 starredOnly
-                  ? 'Show all photos'
+                  ? `Show all ${kind}s`
                   : starredInBucket === 0
-                    ? 'No starred photos in this view'
+                    ? `No starred ${kind}s in this view`
                     : 'Show starred only'
               }
               onClick={() => {
@@ -1629,6 +1794,9 @@ export default function LibraryView({
               </button>
               {toolsOpen && (
                 <div className="toolbar-menu-panel" role="menu">
+                  {video && <button type="button" role="menuitem" className="toolbar-menu-item"
+                    disabled={busy || cacheBusy} onClick={() => void manageVideoCache()}>Video cache…</button>}
+                  {!video && <>
                   <button
                     type="button"
                     role="menuitem"
@@ -1706,6 +1874,7 @@ export default function LibraryView({
                       )}
                     </div>
                   )}
+                  </>}
                   {bucket === 'root' && (
                     <button
                       type="button"
@@ -1725,7 +1894,7 @@ export default function LibraryView({
                         setResetOpen(true)
                       }}
                     >
-                      Reset all to Unclassified
+                      Reset all {kind}s to Unclassified
                     </button>
                   )}
                 </div>
@@ -1734,7 +1903,8 @@ export default function LibraryView({
           </div>
         </div>
 
-        {selected.size > 0 && (
+        {!viewer && retryButton}
+        {selected.size > 0 && !searchExpanded && (
           <div className="selection-bar">
             <span>{selected.size} selected</span>
             {bucketAllowsMoves(bucket) ? (
@@ -1766,7 +1936,7 @@ export default function LibraryView({
                 </p>
                 {searchGroups.map(group => (
                   <section className="device-group" key={group.key}>
-                    <DeviceHeading name={group.name} names={group.items.map(hit => hit.photo.name)}
+                    <DeviceHeading kind={kind} name={group.name} names={group.items.map(hit => hit.photo.name)}
                       selected={selected} onSelect={toggleSelectNames} disabled={busy || detecting || searchExpanded}
                       expanded={!collapsed.has(group.key)} onToggle={() => toggleGroup(group.key)} />
                     {!collapsed.has(group.key) && <div className="library-search-grid">
@@ -1775,9 +1945,16 @@ export default function LibraryView({
                           key={`${hit.bucket}:${hit.photo.name}`}
                           className={`library-search-hit${!searchExpanded && selected.has(hit.photo.name) ? ' library-search-hit--selected' : ''}`}
                         >
-                          <div className="library-search-hit-media">
-                            <PreviewImg src={imageUrl(hit.photo.url, 'thumb')} alt={hit.photo.name} />
-                            {bucket === 'posting' && hit.bucket === 'posting' && <PostedTick original={hit.photo.name} filename={posting?.files.get(hit.photo.name)} onCompare={setEditPair} />}
+                          <div className="library-search-hit-media" data-revision={hit.photo.revision}>
+                            {video ? <>
+                              <VideoPoster onCached={markCached} photo={hit.photo} bucket={hit.bucket} status={posters.get(hit.photo.revision ?? '')} />
+                              {starred.has(hit.photo.name) && <span className="photo-star-badge" title="Starred">★</span>}
+                              {!searchExpanded && <label className="photo-check">
+                                <input type="checkbox" aria-label={`Select ${hit.photo.name}`} checked={selected.has(hit.photo.name)}
+                                  onChange={() => toggleSelect(hit.photo.name)} />
+                              </label>}
+                            </> : <PreviewImg src={imageUrl(hit.photo.url, 'thumb')} alt={hit.photo.name} />}
+                            {bucket === 'posting' && hit.bucket === 'posting' && <PostedTick original={hit.photo.name} filename={posting?.files.get(hit.photo.name)} video={video} onCompare={openEdit} />}
                           </div>
                           <button type="button" className="library-search-hit-name" title={hit.photo.name}
                             onClick={() => void openSearchHit(hit)}>
@@ -1808,13 +1985,13 @@ export default function LibraryView({
             ) : searchNotFound ? (
               <div className="state">
                 <p>Not found</p>
-                <p className="muted">No photo matches “{searchTrimmed}” in any category.</p>
+                <p className="muted">No {kind} matches “{searchTrimmed}” in any category.</p>
               </div>
             ) : null}
           </div>
         ) : photos.length === 0 && listLoading ? (
           <div className="state">
-            <p>Loading photos…</p>
+            <p>Loading {kind}s…</p>
             <p className="muted">
               {counts[bucket] > 0
                 ? `${counts[bucket].toLocaleString()} in ${bucketLabel(bucket)}`
@@ -1823,19 +2000,19 @@ export default function LibraryView({
           </div>
         ) : photos.length === 0 ? (
           <div className="state">
-            <p>No photos here.</p>
-            <p className="muted">Photos you move to this bucket will appear here.</p>
+            <p>No {kind}s here.</p>
+            <p className="muted">{bucket === 'posted' ? 'Add finished edits to the posted folder in Finder.' : `${plural} you move to this bucket will appear here.`}</p>
           </div>
         ) : sections.length === 0 ? (
           <div className="state">
-            <p>{statusFiltered ? `No ${postingFilter} photos match this view.` : 'No starred photos here.'}</p>
-            <p className="muted">Clear the active filters to see more photos.</p>
+            <p>{statusFiltered ? `No ${postingFilter} ${kind}s match this view.` : `No starred ${kind}s here.`}</p>
+            <p className="muted">Clear the active filters to see more {kind}s.</p>
           </div>
         ) : (
           <div className="library-scroll" ref={justifiedRef}>
             {grids.map(grid => (
               <section key={grid.key} className="device-group">
-                <DeviceHeading name={grid.name} names={grid.names}
+                <DeviceHeading kind={kind} name={grid.name} names={grid.names}
                   selected={selected} onSelect={toggleSelectNames} disabled={busy || detecting || listLoading}
                   expanded={!collapsed.has(grid.key)} onToggle={() => toggleGroup(grid.key)} />
                 {grid.bursts.length > 0 && (
@@ -1886,12 +2063,13 @@ export default function LibraryView({
                                   <label className="photo-check" onClick={(e) => e.stopPropagation()}>
                                     <input
                                       type="checkbox"
+                                      aria-label={`Select ${p.name}`}
                                       checked={selected.has(p.name)}
                                       onChange={() => toggleSelect(p.name)}
                                     />
                                   </label>
                                   <PreviewImg src={imageUrl(p.url, 'thumb')} alt={p.name} />
-                                  {bucket === 'posting' && <PostedTick original={p.name} filename={posting?.files.get(p.name)} onCompare={setEditPair} />}
+                                  {bucket === 'posting' && <PostedTick original={p.name} filename={posting?.files.get(p.name)} video={video} onCompare={openEdit} />}
                                   {starred.has(p.name) && (
                                     <span className="photo-star-badge" title="Starred" aria-label="Starred">
                                       ★
@@ -1941,6 +2119,7 @@ export default function LibraryView({
                                 key={p.name}
                                 ref={focused === i ? focusedTileRef : undefined}
                                 className={`photo-tile photo-tile--justified${showNames ? ' photo-tile--named' : ''}${selected.has(p.name) ? ' photo-tile--selected' : ''}`}
+                                data-revision={p.revision}
                                 style={{ width: tile.width, height: tile.height }}
                                 title={p.name}
                                 draggable={bucketAllowsMoves(bucket)}
@@ -1951,16 +2130,15 @@ export default function LibraryView({
                                   <label className="photo-check" onClick={(e) => e.stopPropagation()}>
                                     <input
                                       type="checkbox"
+                                      aria-label={`Select ${p.name}`}
                                       checked={selected.has(p.name)}
                                       onChange={() => toggleSelect(p.name)}
                                     />
                                   </label>
-                                  <PreviewImg
-                                    src={imageUrl(p.url, 'thumb')}
-                                    alt={p.name}
-                                    onLoad={(e) => noteThumbAspect(p.name, e.currentTarget)}
-                                  />
-                                  {bucket === 'posting' && <PostedTick original={p.name} filename={posting?.files.get(p.name)} onCompare={setEditPair} />}
+                                  {video ? <VideoPoster onCached={markCached} photo={p} bucket={bucket} onAspect={noteThumbAspect} status={posters.get(p.revision ?? '')} /> :
+                                    <PreviewImg src={imageUrl(p.url, 'thumb')} alt={p.name}
+                                      onLoad={(e) => noteThumbAspect(p.name, e.currentTarget)} />}
+                                  {bucket === 'posting' && <PostedTick original={p.name} filename={posting?.files.get(p.name)} video={video} onCompare={openEdit} />}
                                   {starred.has(p.name) && (
                                     <span className="photo-star-badge" title="Starred" aria-label="Starred">
                                       ★
@@ -2000,45 +2178,56 @@ export default function LibraryView({
           document.body,
         )}
 
-      {viewer &&
+      {active && viewer &&
         createPortal(
           <div
-            className="library-viewer"
+            className={`library-viewer${video ? ' library-viewer--video' : ''}`}
+            ref={viewerDialog}
+            tabIndex={-1}
+            aria-label={viewer.name}
+            onKeyDown={e => {
+              if (video && e.key === 'Escape') {
+                e.preventDefault()
+                e.stopPropagation()
+                closeViewer()
+              }
+            }}
             role="dialog"
             aria-modal="true"
-            onClick={() => setViewer(null)}
+            onClick={closeViewer}
           >
             <div className="library-viewer-inner" onClick={(e) => e.stopPropagation()}>
               <div className="library-viewer-stage">
                 <button
                   type="button"
                   className="cull-nav cull-nav--prev"
-                  disabled={!viewerCanPrev}
+                  disabled={busy || !viewerCanPrev || !!postedClip} hidden={!!postedClip}
                   onClick={() => navigateViewer(-1)}
                   title="Previous (←)"
-                  aria-label="Previous photo"
+                  aria-label={`Previous ${kind}`}
                 >
                   ‹
                 </button>
-                <ZoomableImage
-                  src={imageUrl(viewer.url, 'view')}
-                  alt={viewer.name}
-                  resetKey={viewer.name}
-                />
+                {video ? viewer.revision ? (
+                  <VideoPlayer ref={player} key={`${viewerBucket}/${viewer.name}/${playerAttempt}`}
+                    proxyAvailable={proxyAvailable} clip={viewer as Clip} bucket={viewerBucket} info={showExif} />
+                ) : <p>Clip unavailable</p> : (
+                  <ZoomableImage src={imageUrl(viewer.url, 'view')} alt={viewer.name} resetKey={viewer.name} />
+                )}
                 <button
                   type="button"
                   className="cull-nav cull-nav--next"
-                  disabled={!viewerCanNext}
+                  disabled={busy || !viewerCanNext || !!postedClip} hidden={!!postedClip}
                   onClick={() => navigateViewer(1)}
                   title="Next (→)"
-                  aria-label="Next photo"
+                  aria-label={`Next ${kind}`}
                 >
                   ›
                 </button>
                 <button
                   type="button"
                   className="icon-btn viewer-close-toggle"
-                  onClick={() => setViewer(null)}
+                  onClick={closeViewer}
                   title="Close (Esc)"
                   aria-label="Close"
                 >
@@ -2049,7 +2238,7 @@ export default function LibraryView({
                     ★
                   </span>
                 )}
-                {showExif && (
+                {!video && showExif && (
                   <div className="exif-overlay">
                     {exifLines(exif).length > 0 ? (
                       <ul>
@@ -2064,18 +2253,20 @@ export default function LibraryView({
                 )}
               </div>
               <p className="filename">
-                {viewerBurst && viewerBurstIndex >= 0
+                {postedClip ? 'Posted · Read-only' : viewerBurst && viewerBurstIndex >= 0
                   ? `${bucketLabel(bucket)} — burst ${viewerBurstIndex + 1} / ${viewerBurst.photos.length}`
                   : `${bucketLabel(bucket)} — ${focused + 1} / ${visiblePhotos.length}`}
                 {viewer.taken_at ? ` · ${viewer.taken_at}` : ''}
                 {` · ${viewer.name}`}
-                <span className="cull-nav-hint">
+                {!postedClip && <span className="cull-nav-hint">
                   {bucketAllowsMoves(bucket)
                     ? ` · ← → browse · ${moveKeys(bucket)} decide`
                     : ' · ← → browse'}
-                </span>
+                </span>}
               </p>
               <div className="actions">
+                {retryButton}
+                {!postedClip && <>
                 {bucketAllowsMoves(bucket) && (
                   <MoveButtons from={bucket} busy={busy} onMove={requestMove} />
                 )}
@@ -2097,13 +2288,14 @@ export default function LibraryView({
                 >
                   {starred.has(viewer.name) ? '★ Starred' : '☆ Starred'} <kbd>*</kbd>
                 </button>
+                </>}
                 <button
                   type="button"
                   className={`btn btn--neutral${showExif ? ' btn--exif-on' : ''}`}
                   onClick={() => setShowExif((p) => !p)}
-                  title="EXIF (I)"
+                  title={video ? 'Video details (I)' : 'EXIF (I)'}
                 >
-                  EXIF <kbd>I</kbd>
+                  {video ? 'Info' : 'EXIF'} <kbd>I</kbd>
                 </button>
                 <button
                   type="button"
@@ -2128,7 +2320,7 @@ export default function LibraryView({
             onClick={() => setConfirm(null)}
           >
             <div className="confirm-card" onClick={(e) => e.stopPropagation()}>
-              <p>{`Move ${confirm.names.length} photos to ${bucketLabel(confirm.to)}?`}</p>
+              <p>{`Move ${confirm.names.length} ${kind}s to ${bucketLabel(confirm.to)}?`}</p>
               <p className="muted">This will physically move the files.</p>
               <div className="actions">
                 <button type="button" className="btn btn--neutral" onClick={() => setConfirm(null)}>
@@ -2139,7 +2331,7 @@ export default function LibraryView({
                   className="btn btn--like"
                   onClick={() => void doMove(confirm.names, confirm.to)}
                 >
-                  {`Move ${confirm.names.length} Photos`}
+                  {`Move ${confirm.names.length} ${plural}`}
                 </button>
               </div>
             </div>
@@ -2266,9 +2458,9 @@ export default function LibraryView({
             }}
           >
             <div className="confirm-card export-card" onClick={(e) => e.stopPropagation()}>
-              <h3 className="export-title">Reset All to Unclassified</h3>
+              <h3 className="export-title">Reset All {plural} to Unclassified</h3>
               <p className="muted">
-                Move every photo from Liked, Shortlisted, Posting, Sharing, and Disliked back to Unclassified.
+                Move every {kind} from Liked, Shortlisted, Posting, Sharing, and Disliked back to Unclassified.
                 This can be undone with Undo.
               </p>
               <p className="muted export-meta">
@@ -2279,7 +2471,7 @@ export default function LibraryView({
                   counts.sharing +
                   counts.disliked
                 ).toLocaleString()}{' '}
-                classified photos
+                classified {kind}s
               </p>
               <div className="actions">
                 <button

@@ -16,20 +16,46 @@ func Path(root string) string {
 // Corrupt meta without a usable backup yields empty state and nil error
 // (same as missing) so the UI can still boot; Save will fail until fixed.
 func Load(root string) (models.SessionState, error) {
-	f, err := meta.Read(root)
-	if err != nil {
-		if errors.Is(err, meta.ErrCorrupt) {
-			return models.SessionState{}, nil
-		}
-		return models.SessionState{}, err
-	}
-	return f.Session, nil
+	st, _, err := LoadKind(root, models.PhotoKind)
+	return st, err
 }
 
-// Save writes session state into .sorta/meta.json.
+func LoadKind(root string, kind models.MediaKind) (models.SessionState, models.MediaKind, error) {
+	f, err := meta.Read(root)
+	if errors.Is(err, meta.ErrCorrupt) {
+		return models.SessionState{}, models.PhotoKind, nil
+	}
+	if err != nil {
+		return models.SessionState{}, "", err
+	}
+	if f.LastKind == "" {
+		f.LastKind = models.PhotoKind
+	}
+	if kind == models.VideoKind {
+		if f.VideoSession == nil {
+			return models.SessionState{}, f.LastKind, nil
+		}
+		return *f.VideoSession, f.LastKind, nil
+	}
+	return f.Session, f.LastKind, nil
+}
+
 func Save(root string, st models.SessionState) error {
+	return SaveKind(root, models.PhotoKind, st, false)
+}
+
+// Only explicit switches change the startup preference. Debounced position
+// saves from either tab cannot switch the active kind.
+func SaveKind(root string, kind models.MediaKind, st models.SessionState, activate bool) error {
 	return meta.Update(root, func(f *meta.File) error {
-		f.Session = st
+		if kind == models.VideoKind {
+			f.VideoSession = &st
+		} else {
+			f.Session = st
+		}
+		if activate {
+			f.LastKind = kind
+		}
 		return nil
 	})
 }

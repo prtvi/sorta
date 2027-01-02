@@ -2,6 +2,7 @@ package favorites
 
 import (
 	"errors"
+	"slices"
 	"sort"
 
 	"github.com/prtvi/sorta/internal/meta"
@@ -80,4 +81,22 @@ func IsStarred(root, filename string) bool {
 		}
 	}
 	return false
+}
+
+// Rename follows a collision rename without changing unrelated favorites.
+func Rename(root, old, next string) error {
+	if old == next || !IsStarred(root, old) {
+		return nil
+	}
+	return meta.Update(root, func(f *meta.File) error {
+		names := f.Favorites.Names
+		for i, n := range names {
+			if n == old {
+				names[i] = next
+			}
+		}
+		sort.Strings(names)
+		f.Favorites.Names = slices.Compact(names)
+		return nil
+	})
 }

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -8,9 +9,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/prtvi/sorta/internal/filesystem"
 	"github.com/prtvi/sorta/internal/models"
+	"github.com/prtvi/sorta/internal/video"
 )
 
 func TestDirectorySwitch(t *testing.T) {
@@ -117,5 +120,66 @@ func TestSwitchDuringPicker(t *testing.T) {
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/config/choose", nil))
 	if w.Code != 409 || d.config.Root != b {
 		t.Fatal("outdated dialog replaced active folder")
+	}
+}
+
+func TestStopVideoJobs(t *testing.T) {
+	for _, action := range []string{"switch", "shutdown"} {
+		t.Run(action, func(t *testing.T) {
+			root := t.TempDir()
+			store, err := filesystem.NewStore(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(root, "job.mov")
+			if err := os.WriteFile(path, []byte("original"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			source, err := video.Inspect(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := New(store)
+			s.video.Close()
+			started, stopped := make(chan struct{}), make(chan struct{})
+			s.video = video.New(root, func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
+				close(started)
+				<-ctx.Done()
+				close(stopped)
+				return nil, ctx.Err()
+			}, video.DefaultBudget)
+			h, cleanup := s.HandlerWithShutdown()
+			s.video.Request(source, video.Proxy, video.Current, true, false)
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				cleanup()
+				t.Fatal("job never started")
+			}
+			if action == "switch" {
+				defer cleanup()
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, httptest.NewRequest("GET", "/api/config", nil))
+				var config models.ConfigResponse
+				if err := json.Unmarshal(w.Body.Bytes(), &config); err != nil {
+					t.Fatal(err)
+				}
+				body, _ := json.Marshal(models.ConfigRequest{Path: t.TempDir()})
+				r := httptest.NewRequest("PUT", "/api/config", strings.NewReader(string(body)))
+				r.Header.Set("X-Sorta-Directory", config.DirectoryID)
+				w = httptest.NewRecorder()
+				h.ServeHTTP(w, r)
+				if w.Code != http.StatusOK {
+					t.Fatal(w.Body.String())
+				}
+			} else {
+				cleanup()
+			}
+			select {
+			case <-stopped:
+			default:
+				t.Fatal("returned before worker stopped")
+			}
+		})
 	}
 }

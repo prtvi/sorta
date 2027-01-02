@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/prtvi/sorta/internal/burst"
@@ -22,15 +24,18 @@ import (
 
 func (s *Server) handleListPhotos(w http.ResponseWriter, r *http.Request) {
 	// Cull mode: plain scan only — burst detection lives in Library.
-	photos, err := scanner.ScanRoot(s.Store.Root)
+	photos, err := s.Store.ListMedia(models.BucketRoot, requestKind(r))
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "SCAN_FAILED", "Could not scan photos")
+		writeError(w, http.StatusInternalServerError, "SCAN_FAILED", "Could not scan media files")
 		return
 	}
-	stats, err := s.Store.CollectStats()
+	stats, err := s.Store.MediaStats(requestKind(r))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "STATS_FAILED", "Could not collect stats")
 		return
+	}
+	if requestKind(r) == models.VideoKind {
+		s.enrichVideos(models.BucketRoot, photos)
 	}
 	writeJSON(w, http.StatusOK, models.PhotosResponse{
 		Photos: photos,
@@ -41,12 +46,12 @@ func (s *Server) handleListPhotos(w http.ResponseWriter, r *http.Request) {
 // Recheck the directory entries on every request. Edits arrive outside Sorta,
 // so neither the library cache nor the number of files identifies a match.
 func (s *Server) handlePostingStatus(w http.ResponseWriter, r *http.Request) {
-	posting, err := s.listBucketImageNames(models.BucketPosting)
+	posting, err := s.listBucketNames(models.BucketPosting, requestKind(r))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "SCAN_FAILED", "Could not read Posting")
 		return
 	}
-	posted, err := s.listBucketImageNames(models.BucketPosted)
+	posted, err := s.listBucketNames(models.BucketPosted, requestKind(r))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "SCAN_FAILED", "Could not read Posted")
 		return
@@ -75,7 +80,7 @@ func (s *Server) handlePostingStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
-	stats, err := s.Store.CollectStats()
+	stats, err := s.Store.MediaStats(requestKind(r))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "STATS_FAILED", "Could not collect stats")
 		return
@@ -86,9 +91,44 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// Auto-select only at startup, never when a cull queue becomes empty.
+func (s *Server) startupKind(preferred models.MediaKind) models.MediaKind {
+	var photos, videos bool
+	for _, dir := range append([]string{""}, filesystem.ClassificationDirs...) {
+		entries, err := os.ReadDir(filepath.Join(s.Store.Root, dir))
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			photos = photos || scanner.IsSupportedImage(entry.Name())
+			videos = videos || entry.Type().IsRegular() && scanner.Matches(entry.Name(), models.VideoKind)
+			if photos && videos {
+				return preferred
+			}
+		}
+	}
+	if videos {
+		return models.VideoKind
+	}
+	return models.PhotoKind
+}
+
 func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
-	st, _ := session.Load(s.Store.Root)
-	writeJSON(w, http.StatusOK, st)
+	kind := requestKind(r)
+	st, last, _ := session.LoadKind(s.Store.Root, kind)
+	if r.URL.Query().Get("startup") == "1" {
+		last = s.startupKind(last)
+		if last != kind {
+			st, _, _ = session.LoadKind(s.Store.Root, last)
+		}
+	}
+	writeJSON(w, 200, struct {
+		models.SessionState
+		LastKind models.MediaKind `json:"lastKind"`
+	}{st, last})
 }
 
 func (s *Server) handlePutSession(w http.ResponseWriter, r *http.Request) {
@@ -102,7 +142,7 @@ func (s *Server) handlePutSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid JSON body")
 		return
 	}
-	if err := session.Save(s.Store.Root, st); err != nil {
+	if err := session.SaveKind(s.Store.Root, requestKind(r), st, r.URL.Query().Get("activate") == "1"); err != nil {
 		writeError(w, http.StatusInternalServerError, "SESSION_SAVE_FAILED", "Could not save session")
 		return
 	}
@@ -111,6 +151,13 @@ func (s *Server) handlePutSession(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetFavorites(w http.ResponseWriter, r *http.Request) {
 	st, _ := favorites.Load(s.Store.Root)
+	names := []string{}
+	for _, n := range st.Names {
+		if scanner.Matches(n, requestKind(r)) {
+			names = append(names, n)
+		}
+	}
+	st.Names = names
 	writeJSON(w, http.StatusOK, st)
 }
 
@@ -132,7 +179,7 @@ func (s *Server) handlePutStar(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Starred {
 		if _, err := s.Store.FindInLibrary(filename); err != nil {
-			writeError(w, http.StatusNotFound, "PHOTO_NOT_FOUND", "Photo not found")
+			writeError(w, http.StatusNotFound, "PHOTO_NOT_FOUND", "File not found")
 			return
 		}
 	}
@@ -154,6 +201,18 @@ func (s *Server) handleLibrary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Video discovery is cheap and must never consume the annotated photo cache.
+	if requestKind(r) == models.VideoKind {
+		clips, err := s.Store.ListMedia(bucket, models.VideoKind)
+		if err != nil {
+			writeError(w, 500, "SCAN_FAILED", "Could not list videos")
+			return
+		}
+		s.enrichVideos(bucket, clips)
+		size, _ := s.Store.BucketDirSize(bucket)
+		writeJSON(w, 200, models.LibraryResponse{Bucket: bucket, Photos: clips, Singles: clips, Bursts: []models.BurstGroup{}, DirSizeBytes: size})
+		return
+	}
 	// Cheap name-list fingerprint first — avoid EXIF rescan when cache is warm.
 	names, err := s.listBucketImageNames(bucket)
 	if err != nil {
@@ -323,14 +382,14 @@ func (s *Server) handleReveal(w http.ResponseWriter, r *http.Request) {
 	}
 	if _, err := os.Stat(path); err != nil {
 		if os.IsNotExist(err) {
-			writeError(w, http.StatusNotFound, "PHOTO_NOT_FOUND", "Photo not found")
+			writeError(w, http.StatusNotFound, "PHOTO_NOT_FOUND", "File not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "FILE_READ_FAILED", "Could not read photo")
+		writeError(w, http.StatusInternalServerError, "FILE_READ_FAILED", "Could not read file")
 		return
 	}
 	if err := RevealHook(path); err != nil {
-		writeError(w, http.StatusInternalServerError, "REVEAL_FAILED", "Could not show photo in file manager")
+		writeError(w, http.StatusInternalServerError, "REVEAL_FAILED", "Could not show file in file manager")
 		return
 	}
 	writeJSON(w, http.StatusOK, models.RevealResponse{Success: true, Path: path})
@@ -399,6 +458,35 @@ func (s *Server) handleServeBucketPhoto(w http.ResponseWriter, r *http.Request) 
 	s.serveImage(w, r, path, filename)
 }
 
+// A post-commit scan failure must never invite a second move.
+func (s *Server) mutationStats(kind models.MediaKind) *models.Stats {
+	stats, err := s.Store.MediaStats(kind)
+	if err != nil {
+		log.Printf("refresh stats after move: %v", err)
+		return nil
+	}
+	return &stats
+}
+
+func (s *Server) matchesRevision(bucket models.Bucket, name, rev string) bool {
+	src, err := s.videoSource(bucket, name)
+	return err == nil && src.Revision == rev
+}
+
+// Old clients may omit rev. New video clients bind decisions (including retries)
+// to the revision seen in the viewer, even if the filename is later reused.
+func (s *Server) currentClip(w http.ResponseWriter, r *http.Request, bucket models.Bucket, name string) bool {
+	rev := r.URL.Query().Get("rev")
+	if requestKind(r) != models.VideoKind || rev == "" {
+		return true
+	}
+	if !s.matchesRevision(bucket, name, rev) {
+		writeError(w, http.StatusConflict, "CLIP_CHANGED", "Clip changed or disappeared. Refresh the folder before moving it.")
+		return false
+	}
+	return true
+}
+
 func (s *Server) handleAction(w http.ResponseWriter, r *http.Request) {
 	filename := r.PathValue("filename")
 	if _, err := filesystem.SanitizeFilename(filename); err != nil {
@@ -421,34 +509,32 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !s.currentClip(w, r, models.BucketRoot, filename) {
+		return
+	}
 	rec, err := s.Store.MoveToClassification(filename, req.Action)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			writeError(w, http.StatusNotFound, "PHOTO_NOT_FOUND", "Photo not found")
+			writeError(w, http.StatusNotFound, "PHOTO_NOT_FOUND", "File not found")
 			return
 		}
 		if strings.Contains(err.Error(), "invalid") {
 			writeError(w, http.StatusBadRequest, "INVALID_FILENAME", "Invalid filename")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "FILE_MOVE_FAILED", "Could not move photo")
+		writeError(w, http.StatusInternalServerError, "FILE_MOVE_FAILED", "Could not move file")
 		return
 	}
 
-	s.pushUndo(*rec)
-	s.invalidateLibraryCache()
+	s.recordMoves(requestKind(r), *rec)
 
-	stats, err := s.Store.CollectStats()
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "STATS_FAILED", "Could not collect stats")
-		return
-	}
+	stats := s.mutationStats(requestKind(r))
 
 	writeJSON(w, http.StatusOK, models.ActionResponse{
 		Success: true,
-		Photo:   filename,
-		Action:  req.Action,
-		Stats:   stats,
+		Photo:   filename, Destination: rec.Filename,
+		Action: req.Action,
+		Stats:  stats,
 	})
 }
 
@@ -530,7 +616,7 @@ func (s *Server) handleBurstKeep(w http.ResponseWriter, r *http.Request) {
 		rec, err := s.Store.MoveBetweenBuckets(name, req.From, to)
 		if err != nil {
 			if len(records) > 0 {
-				s.pushUndo(records...)
+				s.recordMoves(requestKind(r), records...)
 			}
 			if errors.Is(err, os.ErrNotExist) {
 				writeError(w, http.StatusNotFound, "PHOTO_NOT_FOUND", "Photo not found during burst keep")
@@ -543,14 +629,9 @@ func (s *Server) handleBurstKeep(w http.ResponseWriter, r *http.Request) {
 		moved = append(moved, name)
 	}
 
-	s.pushUndo(records...)
-	s.invalidateLibraryCache()
+	s.recordMoves(requestKind(r), records...)
 
-	stats, err := s.Store.CollectStats()
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "STATS_FAILED", "Could not collect stats")
-		return
-	}
+	stats := s.mutationStats(requestKind(r))
 
 	writeJSON(w, http.StatusOK, models.BurstKeepResponse{
 		Success: true,
@@ -571,7 +652,7 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid JSON body")
 		return
 	}
-	if _, err := filesystem.SanitizeFilename(req.Filename); err != nil {
+	if _, err := filesystem.SanitizeFilename(req.Filename); err != nil || !scanner.Matches(req.Filename, requestKind(r)) {
 		writeError(w, http.StatusBadRequest, "INVALID_FILENAME", "Invalid filename")
 		return
 	}
@@ -580,39 +661,37 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !req.From.Movable() || !req.To.Movable() {
-		writeError(w, http.StatusBadRequest, "IMMUTABLE_BUCKET", "Posted is Finder-managed; photos cannot be moved in or out")
+		writeError(w, http.StatusBadRequest, "IMMUTABLE_BUCKET", "Posted is Finder-managed. Files cannot be moved in or out.")
 		return
 	}
 
+	if !s.currentClip(w, r, req.From, req.Filename) {
+		return
+	}
 	rec, err := s.Store.MoveBetweenBuckets(req.Filename, req.From, req.To)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			writeError(w, http.StatusNotFound, "PHOTO_NOT_FOUND", "Photo not found")
+			writeError(w, http.StatusNotFound, "PHOTO_NOT_FOUND", "File not found")
 			return
 		}
 		if strings.Contains(err.Error(), "same") {
 			writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "FILE_MOVE_FAILED", "Could not move photo")
+		writeError(w, http.StatusInternalServerError, "FILE_MOVE_FAILED", "Could not move file")
 		return
 	}
 
-	s.pushUndo(*rec)
-	s.invalidateLibraryCache()
+	s.recordMoves(requestKind(r), *rec)
 
-	stats, err := s.Store.CollectStats()
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "STATS_FAILED", "Could not collect stats")
-		return
-	}
+	stats := s.mutationStats(requestKind(r))
 
 	writeJSON(w, http.StatusOK, models.MoveResponse{
 		Success:  true,
-		Filename: req.Filename,
-		From:     req.From,
-		To:       req.To,
-		Stats:    stats,
+		Filename: req.Filename, Destination: rec.Filename,
+		From:  req.From,
+		To:    req.To,
+		Stats: stats,
 	})
 }
 
@@ -632,43 +711,47 @@ func (s *Server) handleMoveBulk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !req.To.Movable() {
-		writeError(w, http.StatusBadRequest, "IMMUTABLE_BUCKET", "Posted is Finder-managed; photos cannot be moved in or out")
+		writeError(w, http.StatusBadRequest, "IMMUTABLE_BUCKET", "Posted is Finder-managed. Files cannot be moved in or out.")
 		return
 	}
 	if len(req.Photos) == 0 {
-		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "No photos provided")
+		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "No files provided")
 		return
 	}
 
+	kind := requestKind(r)
+	for _, item := range req.Photos {
+		if _, err := filesystem.SanitizeFilename(item.Filename); err != nil || !scanner.Matches(item.Filename, kind) || !item.From.Movable() || item.From == req.To {
+			writeError(w, 400, "INVALID_REQUEST", "Invalid bulk move source or media kind")
+			return
+		}
+	}
+	// Reject a stale selection before moving even its first item.
+	if kind == models.VideoKind {
+		for _, item := range req.Photos {
+			if item.Revision == "" {
+				writeError(w, 400, "MISSING_REVISION", "Refresh the video selection before moving it.")
+				return
+			}
+			if !s.matchesRevision(item.From, item.Filename, item.Revision) {
+				writeError(w, 409, "CLIP_CHANGED", "A selected clip changed or disappeared. Refresh your selection.")
+				return
+			}
+		}
+	}
 	results := make([]models.BulkMoveItemResult, 0, len(req.Photos))
 	var records []models.ActionRecord
 	moved, failed := 0, 0
-
 	for _, item := range req.Photos {
 		res := models.BulkMoveItemResult{Filename: item.Filename}
-		if _, err := filesystem.SanitizeFilename(item.Filename); err != nil {
-			res.Error = "INVALID_FILENAME"
-			failed++
-			results = append(results, res)
-			continue
-		}
-		if !item.From.Valid() {
-			res.Error = "INVALID_BUCKET"
-			failed++
-			results = append(results, res)
-			continue
-		}
-		if !item.From.Movable() {
-			res.Error = "IMMUTABLE_BUCKET"
-			failed++
-			results = append(results, res)
-			continue
-		}
-		if item.From == req.To {
-			res.Error = "INVALID_REQUEST"
-			failed++
-			results = append(results, res)
-			continue
+		// An external edit may occur during a long batch.
+		if kind == models.VideoKind {
+			if !s.matchesRevision(item.From, item.Filename, item.Revision) {
+				res.Error = "CLIP_CHANGED"
+				failed++
+				results = append(results, res)
+				continue
+			}
 		}
 		rec, err := s.Store.MoveBetweenBuckets(item.Filename, item.From, req.To)
 		if err != nil {
@@ -682,19 +765,15 @@ func (s *Server) handleMoveBulk(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		res.Success = true
+		res.Destination = rec.Filename
 		moved++
 		records = append(records, *rec)
 		results = append(results, res)
 	}
 
-	s.pushUndo(records...)
-	s.invalidateLibraryCache()
+	s.recordMoves(requestKind(r), records...)
 
-	stats, err := s.Store.CollectStats()
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "STATS_FAILED", "Could not collect stats")
-		return
-	}
+	stats := s.mutationStats(requestKind(r))
 
 	writeJSON(w, http.StatusOK, models.BulkMoveResponse{
 		Success:     failed == 0,
@@ -716,14 +795,20 @@ func (s *Server) handleResetUnclassified(w http.ResponseWriter, r *http.Request)
 	var records []models.ActionRecord
 	moved, failed := 0, 0
 
+	// Finish discovery before moving anything so a scan error cannot strand
+	// an unrecorded partial reset.
+	names := make(map[models.Bucket][]string)
 	for _, from := range sources {
-		photos, err := s.Store.ListLibraryBucket(from)
+		files, err := s.listBucketNames(from, requestKind(r))
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "SCAN_FAILED", "Could not scan library bucket")
 			return
 		}
-		for _, p := range photos {
-			rec, err := s.Store.MoveBetweenBuckets(p.Name, from, models.BucketRoot)
+		names[from] = files
+	}
+	for _, from := range sources {
+		for _, name := range names[from] {
+			rec, err := s.Store.MoveBetweenBuckets(name, from, models.BucketRoot)
 			if err != nil {
 				failed++
 				continue
@@ -733,14 +818,9 @@ func (s *Server) handleResetUnclassified(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
-	s.pushUndo(records...)
-	s.invalidateLibraryCache()
+	s.recordMoves(requestKind(r), records...)
 
-	stats, err := s.Store.CollectStats()
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "STATS_FAILED", "Could not collect stats")
-		return
-	}
+	stats := s.mutationStats(requestKind(r))
 
 	writeJSON(w, http.StatusOK, models.ResetUnclassifiedResponse{
 		Success:     failed == 0,
@@ -751,32 +831,39 @@ func (s *Server) handleResetUnclassified(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleUndo(w http.ResponseWriter, r *http.Request) {
-	s.mu.Lock()
-	if len(s.undo) == 0 {
-		s.mu.Unlock()
+	kind := requestKind(r)
+	if len(s.undo[kind]) == 0 {
 		writeJSON(w, http.StatusOK, models.UndoResponse{
 			Success: false,
 			Reason:  "nothing_to_undo",
 		})
 		return
 	}
-	entry := s.undo[len(s.undo)-1]
-	s.undo = s.undo[:len(s.undo)-1]
-	s.mu.Unlock()
+	entry := s.undo[kind][len(s.undo[kind])-1]
+	s.undo[kind] = s.undo[kind][:len(s.undo[kind])-1]
 
 	restored := make([]models.UndoPhoto, 0, len(entry.Records))
 	var lastName string
+	var retry []models.ActionRecord
+	var failures []models.UndoFailure
 	for i := len(entry.Records) - 1; i >= 0; i-- {
 		rec := entry.Records[i]
 		name, err := s.Store.UndoMove(rec)
 		if err != nil {
-			remaining := entry.Records[:i+1]
-			s.mu.Lock()
-			s.undo = append(s.undo, models.UndoEntry{Records: remaining})
-			s.mu.Unlock()
-			writeError(w, http.StatusInternalServerError, "FILE_MOVE_FAILED", "Could not undo move")
-			return
+			code := "FILE_MOVE_FAILED"
+			if errors.Is(err, filesystem.ErrUndoChanged) {
+				code = "FILE_CHANGED"
+			} else if errors.Is(err, os.ErrNotExist) {
+				code = "FILE_MISSING"
+			}
+			failures = append(failures, models.UndoFailure{Filename: rec.Filename, Bucket: rec.ToBucket, Code: code})
+			retry = append(retry, rec)
+			continue
 		}
+		if kind == models.VideoKind {
+			s.video.Moved(rec.Destination, filepath.Join(filepath.Dir(rec.OriginalPath), name))
+		}
+		s.renameFavorite(rec.Filename, name)
 		lastName = name
 		bucket := rec.FromBucket
 		if bucket == "" {
@@ -786,6 +873,9 @@ func (s *Server) handleUndo(w http.ResponseWriter, r *http.Request) {
 		if bucket.LibraryBucket() {
 			url = "/photos/" + string(bucket) + "/" + name
 		}
+		if kind == models.VideoKind {
+			url = ""
+		}
 		restored = append(restored, models.UndoPhoto{
 			Name:   name,
 			URL:    url,
@@ -793,20 +883,24 @@ func (s *Server) handleUndo(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	s.invalidateLibraryCache()
-
-	stats, err := s.Store.CollectStats()
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "STATS_FAILED", "Could not collect stats")
-		return
+	if len(retry) > 0 {
+		// Undo walks backwards. Preserve the original order for the next attempt.
+		slices.Reverse(retry)
+		s.undo[kind] = append(s.undo[kind], models.UndoEntry{Records: retry})
+	}
+	if kind == models.PhotoKind {
+		s.invalidateLibraryCache()
 	}
 
+	stats := s.mutationStats(requestKind(r))
+
 	writeJSON(w, http.StatusOK, models.UndoResponse{
-		Success: true,
-		Photo:   lastName,
-		Photos:  restored,
-		Count:   len(entry.Records),
-		Stats:   stats,
+		Success:  len(failures) == 0,
+		Failures: failures,
+		Photo:    lastName,
+		Photos:   restored,
+		Count:    len(restored),
+		Stats:    stats,
 	})
 }
 

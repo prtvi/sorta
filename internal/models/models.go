@@ -1,5 +1,7 @@
 package models
 
+import "os"
+
 // Bucket is a physical photo location under the working directory.
 type Bucket string
 
@@ -35,8 +37,34 @@ func (b Bucket) Movable() bool {
 	return b.Valid() && b != BucketPosted
 }
 
-// Photo represents a photo file.
+type MediaKind string
+
+const (
+	PhotoKind MediaKind = "photo"
+	VideoKind MediaKind = "video"
+)
+
+// VideoDetails is populated incrementally. Discovery only requires file size.
+type VideoDetails struct {
+	SizeBytes     *int64  `json:"size_bytes,omitempty"`
+	DurationMS    *int64  `json:"duration_ms,omitempty"`
+	Width         int     `json:"width,omitempty"`
+	Height        int     `json:"height,omitempty"`
+	Rotation      *int    `json:"rotation,omitempty"`
+	FrameRate     float64 `json:"frame_rate,omitempty"`
+	VideoCodec    string  `json:"video_codec,omitempty"`
+	AudioCodec    string  `json:"audio_codec,omitempty"`
+	Bitrate       int64   `json:"bitrate,omitempty"`
+	AudioChannels int     `json:"audio_channels,omitempty"`
+}
+
+// Photo retains the legacy listing name for both kinds of media.
 type Photo struct {
+	ModifiedAt string        `json:"modified_at,omitempty"`
+	Revision   string        `json:"revision,omitempty"`
+	Kind       MediaKind     `json:"kind"`
+	Video      *VideoDetails `json:"video,omitempty"`
+
 	Camera     string `json:"camera,omitempty"`
 	Name       string `json:"name"`
 	URL        string `json:"url"`
@@ -89,17 +117,19 @@ type BurstKeepResponse struct {
 	Success bool     `json:"success"`
 	Kept    string   `json:"kept"`
 	Moved   []string `json:"moved"`
-	Stats   Stats    `json:"stats"`
+	Stats   *Stats   `json:"stats,omitempty"`
 }
 
 // CompanionMove records a sidecar file moved with a photo (e.g. Sony .ARW).
 type CompanionMove struct {
+	Identity     os.FileInfo `json:"-"`
 	OriginalPath string
 	Destination  string
 }
 
 // ActionRecord stores enough information to undo a move.
 type ActionRecord struct {
+	Identity     os.FileInfo `json:"-"`
 	Filename     string
 	OriginalPath string
 	Destination  string
@@ -169,10 +199,11 @@ type StatsResponse struct {
 
 // ActionResponse is returned after a successful classification.
 type ActionResponse struct {
-	Success bool        `json:"success"`
-	Photo   string      `json:"photo"`
-	Action  PhotoAction `json:"action"`
-	Stats   Stats       `json:"stats"`
+	Destination string      `json:"destination,omitempty"`
+	Success     bool        `json:"success"`
+	Photo       string      `json:"photo"`
+	Action      PhotoAction `json:"action"`
+	Stats       *Stats      `json:"stats,omitempty"`
 }
 
 // MoveRequest is POST /api/photos/move.
@@ -184,15 +215,17 @@ type MoveRequest struct {
 
 // MoveResponse is a single move result.
 type MoveResponse struct {
-	Success  bool   `json:"success"`
-	Filename string `json:"filename"`
-	From     Bucket `json:"from,omitempty"`
-	To       Bucket `json:"to,omitempty"`
-	Stats    Stats  `json:"stats,omitempty"`
+	Destination string `json:"destination,omitempty"`
+	Success     bool   `json:"success"`
+	Filename    string `json:"filename"`
+	From        Bucket `json:"from,omitempty"`
+	To          Bucket `json:"to,omitempty"`
+	Stats       *Stats `json:"stats,omitempty"`
 }
 
 // BulkMoveItem is one photo in a bulk move.
 type BulkMoveItem struct {
+	Revision string `json:"revision,omitempty"`
 	Filename string `json:"filename"`
 	From     Bucket `json:"from"`
 }
@@ -205,9 +238,10 @@ type BulkMoveRequest struct {
 
 // BulkMoveItemResult is per-file outcome.
 type BulkMoveItemResult struct {
-	Filename string `json:"filename"`
-	Success  bool   `json:"success"`
-	Error    string `json:"error,omitempty"`
+	Destination string `json:"destination,omitempty"`
+	Filename    string `json:"filename"`
+	Success     bool   `json:"success"`
+	Error       string `json:"error,omitempty"`
 }
 
 // BulkMoveResponse summarizes a bulk move.
@@ -216,15 +250,15 @@ type BulkMoveResponse struct {
 	MovedCount  int                  `json:"movedCount"`
 	FailedCount int                  `json:"failedCount"`
 	Results     []BulkMoveItemResult `json:"results"`
-	Stats       Stats                `json:"stats"`
+	Stats       *Stats               `json:"stats,omitempty"`
 }
 
 // ResetUnclassifiedResponse is POST /api/photos/reset-unclassified.
 type ResetUnclassifiedResponse struct {
-	Success     bool  `json:"success"`
-	MovedCount  int   `json:"movedCount"`
-	FailedCount int   `json:"failedCount"`
-	Stats       Stats `json:"stats"`
+	Success     bool   `json:"success"`
+	MovedCount  int    `json:"movedCount"`
+	FailedCount int    `json:"failedCount"`
+	Stats       *Stats `json:"stats,omitempty"`
 }
 
 // UndoPhoto is a file restored by undo.
@@ -234,22 +268,30 @@ type UndoPhoto struct {
 	Bucket Bucket `json:"bucket"`
 }
 
+// UndoFailure identifies a file still pending at its classified location.
+type UndoFailure struct {
+	Filename string `json:"filename"`
+	Bucket   Bucket `json:"bucket"`
+	Code     string `json:"code"`
+}
+
 // UndoResponse is returned after undo.
 type UndoResponse struct {
-	Success bool        `json:"success"`
-	Photo   string      `json:"photo,omitempty"`
-	Photos  []UndoPhoto `json:"photos,omitempty"`
-	Count   int         `json:"count,omitempty"`
-	Reason  string      `json:"reason,omitempty"`
-	Stats   Stats       `json:"stats,omitempty"`
+	Failures []UndoFailure `json:"failures,omitempty"`
+	Success  bool          `json:"success"`
+	Photo    string        `json:"photo,omitempty"`
+	Photos   []UndoPhoto   `json:"photos,omitempty"`
+	Count    int           `json:"count"`
+	Reason   string        `json:"reason,omitempty"`
+	Stats    *Stats        `json:"stats,omitempty"`
 }
 
 // ExportRequest is POST /api/export.
 type ExportRequest struct {
-	Bucket      Bucket   `json:"bucket"`
-	Destination string   `json:"destination"`
-	BatchSize   int      `json:"batch_size,omitempty"`
-	MaxBytes    int64    `json:"max_bytes,omitempty"`
+	Bucket      Bucket `json:"bucket"`
+	Destination string `json:"destination"`
+	BatchSize   int    `json:"batch_size,omitempty"`
+	MaxBytes    int64  `json:"max_bytes,omitempty"`
 	// Mode is "compressed" (default, JPEG ≤ max_bytes) or "original" (byte-for-byte copy).
 	Mode  string   `json:"mode,omitempty"`
 	Names []string `json:"names,omitempty"`

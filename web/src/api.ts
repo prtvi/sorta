@@ -10,7 +10,25 @@ export function toastToneForBucket(bucket: Bucket): ToastTone {
   return bucket
 }
 
+export type MediaKind = 'photo' | 'video'
+
+export interface VideoDetails {
+  size_bytes?: number
+  duration_ms?: number
+  width?: number
+  height?: number
+  rotation?: number
+  frame_rate?: number
+  video_codec?: string
+  audio_codec?: string
+  bitrate?: number
+  audio_channels?: number
+}
+
 export interface Photo {
+  kind?: MediaKind
+  revision?: string
+  video?: VideoDetails
   camera?: string
   name: string
   url: string
@@ -18,6 +36,7 @@ export interface Photo {
   burst_index?: number
   burst_size?: number
   taken_at?: string
+  modified_at?: string
 }
 
 /** Display URL for a photo — serves a cached resized JPEG, not the original. */
@@ -91,33 +110,35 @@ export interface LibraryResponse {
 }
 
 export interface ActionResponse {
+  destination?: string
   success: boolean
   photo: string
   action: PhotoAction
-  stats: Stats
+  stats?: Stats
 }
 
 export interface MoveResponse {
+  destination?: string
   success: boolean
   filename: string
   from: Bucket
   to: Bucket
-  stats: Stats
+  stats?: Stats
 }
 
 export interface BulkMoveResponse {
   success: boolean
   movedCount: number
   failedCount: number
-  results: { filename: string; success: boolean; error?: string }[]
-  stats: Stats
+  results: { filename: string; destination?: string; success: boolean; error?: string }[]
+  stats?: Stats
 }
 
 export interface BurstKeepResponse {
   success: boolean
   kept: string
   moved: string[]
-  stats: Stats
+  stats?: Stats
 }
 
 export interface UndoPhoto {
@@ -127,6 +148,7 @@ export interface UndoPhoto {
 }
 
 export interface UndoResponse {
+  failures?: { filename: string; bucket: Bucket; code: string }[]
   success: boolean
   photo?: string
   photos?: UndoPhoto[]
@@ -147,6 +169,7 @@ export interface ExifMetadata {
 }
 
 export interface SessionState {
+  lastKind?: MediaKind
   mode: string
   lastPhoto: string
   lastBucket: string
@@ -164,7 +187,7 @@ export interface ApiError {
   error: { code: string; message: string }
 }
 
-async function parseJSON<T>(res: Response): Promise<T> {
+export async function parseJSON<T>(res: Response): Promise<T> {
   const data = await res.json()
   if (!res.ok) {
     const err = data as ApiError
@@ -182,7 +205,7 @@ function withDecision(ms?: number): HeadersInit {
 // tab must never apply a decision to a new folder with the same filenames.
 let directoryId: string | undefined
 
-async function directoryFetch(url: string, init?: RequestInit): Promise<Response> {
+export async function directoryFetch(url: string, init?: RequestInit): Promise<Response> {
   if (!directoryId) throw new Error('Folder configuration is still loading')
   const headers = new Headers(init?.headers)
   headers.set('X-Sorta-Directory', directoryId)
@@ -214,13 +237,13 @@ export async function chooseConfigFolder(): Promise<ConfigResponse> {
   return parseJSON<ConfigResponse>(res)
 }
 
-export async function fetchPhotos(): Promise<PhotosResponse> {
-  const res = await directoryFetch('/api/photos')
+export async function fetchPhotos(kind: MediaKind = 'photo'): Promise<PhotosResponse> {
+  const res = await directoryFetch(`/api/photos?kind=${kind}`)
   return parseJSON<PhotosResponse>(res)
 }
 
-export async function fetchPostingStatus(signal: AbortSignal) {
-  const res = await directoryFetch('/api/posting-status', { signal })
+export async function fetchPostingStatus(signal: AbortSignal, kind: MediaKind = 'photo') {
+  const res = await directoryFetch(`/api/posting-status?kind=${kind}`, { signal })
   const { matches, postedCount } = await parseJSON<{
     matches: Record<string, string>
     postedCount: number
@@ -230,13 +253,13 @@ export async function fetchPostingStatus(signal: AbortSignal) {
   return { files, postedCount, posted, pending: files.size - posted }
 }
 
-export async function fetchStats(): Promise<StatsResponse> {
-  const res = await directoryFetch('/api/stats')
+export async function fetchStats(kind: MediaKind = 'photo'): Promise<StatsResponse> {
+  const res = await directoryFetch(`/api/stats?kind=${kind}`)
   return parseJSON<StatsResponse>(res)
 }
 
-export async function fetchLibrary(bucket: Bucket): Promise<LibraryResponse> {
-  const res = await directoryFetch(`/api/library/${bucket}`)
+export async function fetchLibrary(bucket: Bucket, kind: MediaKind = 'photo', signal?: AbortSignal): Promise<LibraryResponse> {
+  const res = await directoryFetch(`/api/library/${bucket}?kind=${kind}`, { signal })
   return parseJSON<LibraryResponse>(res)
 }
 
@@ -249,8 +272,10 @@ export async function classifyPhoto(
   filename: string,
   action: PhotoAction,
   decisionMs?: number,
+  kind: MediaKind = 'photo',
+  revision?: string,
 ): Promise<ActionResponse> {
-  const res = await directoryFetch(`/api/photos/${encodeURIComponent(filename)}/action`, {
+  const res = await directoryFetch(`/api/photos/${encodeURIComponent(filename)}/action?kind=${kind}${revision ? '&rev=' + encodeURIComponent(revision) : ''}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...withDecision(decisionMs) },
     body: JSON.stringify({ action }),
@@ -263,8 +288,10 @@ export async function movePhoto(
   from: Bucket,
   to: Bucket,
   decisionMs?: number,
+  kind: MediaKind = 'photo',
+  revision?: string,
 ): Promise<MoveResponse> {
-  const res = await directoryFetch('/api/photos/move', {
+  const res = await directoryFetch(`/api/photos/move?kind=${kind}${revision ? '&rev=' + encodeURIComponent(revision) : ''}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...withDecision(decisionMs) },
     body: JSON.stringify({ filename, from, to }),
@@ -273,10 +300,11 @@ export async function movePhoto(
 }
 
 export async function movePhotosBulk(
-  photos: { filename: string; from: Bucket }[],
+  photos: { filename: string; from: Bucket; revision?: string }[],
   to: Bucket,
+  kind: MediaKind = 'photo',
 ): Promise<BulkMoveResponse> {
-  const res = await directoryFetch('/api/photos/move-bulk', {
+  const res = await directoryFetch(`/api/photos/move-bulk?kind=${kind}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ photos, to }),
@@ -317,11 +345,11 @@ export interface ResetUnclassifiedResponse {
   success: boolean
   movedCount: number
   failedCount: number
-  stats: Stats
+  stats?: Stats
 }
 
-export async function resetToUnclassified(): Promise<ResetUnclassifiedResponse> {
-  const res = await directoryFetch('/api/photos/reset-unclassified', { method: 'POST' })
+export async function resetToUnclassified(kind: MediaKind = 'photo'): Promise<ResetUnclassifiedResponse> {
+  const res = await directoryFetch(`/api/photos/reset-unclassified?kind=${kind}`, { method: 'POST' })
   return parseJSON<ResetUnclassifiedResponse>(res)
 }
 
@@ -346,8 +374,17 @@ export async function exportBucket(
   return parseJSON<ExportResponse>(res)
 }
 
-export async function undoLast(): Promise<UndoResponse> {
-  const res = await directoryFetch('/api/undo', { method: 'POST' })
+export function undoWarning(result: UndoResponse): string | undefined {
+  const failures = result.failures
+  if (!failures?.length) return
+  const first = failures[0]
+  const reason = first.code === 'FILE_CHANGED' ? 'file or RAW changed'
+    : first.code === 'FILE_MISSING' ? 'file or RAW missing' : 'move failed'
+  return `Restored ${result.count ?? 0}. ${failures.length} pending. ${first.filename} (${reason}). Retry Undo after resolving.`
+}
+
+export async function undoLast(kind: MediaKind = 'photo'): Promise<UndoResponse> {
+  const res = await directoryFetch(`/api/undo?kind=${kind}`, { method: 'POST' })
   return parseJSON<UndoResponse>(res)
 }
 
@@ -357,22 +394,23 @@ export async function fetchExif(filename: string, from?: Bucket): Promise<ExifMe
   return parseJSON<ExifMetadata>(res)
 }
 
-export async function revealPhoto(filename: string, from?: Bucket): Promise<{ success: boolean; path?: string }> {
-  const q = from ? `?from=${encodeURIComponent(from)}` : ''
-  const res = await directoryFetch(`/api/photos/${encodeURIComponent(filename)}/reveal${q}`, { method: 'POST' })
+export async function revealPhoto(filename: string, from?: Bucket, kind: MediaKind = 'photo'): Promise<{ success: boolean; path?: string }> {
+  const q = from ? `&from=${encodeURIComponent(from)}` : ''
+  const res = await directoryFetch(`/api/photos/${encodeURIComponent(filename)}/reveal?kind=${kind}${q}`, { method: 'POST' })
   return parseJSON(res)
 }
 
-export async function fetchSession(): Promise<SessionState> {
-  const res = await directoryFetch('/api/session')
+export async function fetchSession(kind: MediaKind = 'photo', startup = false): Promise<SessionState> {
+  const res = await directoryFetch(`/api/session?kind=${kind}${startup ? "&startup=1" : ""}`)
   return parseJSON<SessionState>(res)
 }
 
-export async function saveSession(state: SessionState): Promise<SessionState> {
-  const res = await directoryFetch('/api/session', {
+export async function saveSession(state: SessionState, kind: MediaKind = 'photo', activate = false): Promise<SessionState> {
+  const res = await directoryFetch(`/api/session?kind=${kind}${activate ? '&activate=1' : ''}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(state),
+    keepalive: true,
   })
   return parseJSON<SessionState>(res)
 }
@@ -387,13 +425,13 @@ export interface StarResponse {
   starred: boolean
 }
 
-export async function fetchFavorites(): Promise<FavoritesState> {
-  const res = await directoryFetch('/api/favorites')
+export async function fetchFavorites(kind: MediaKind = 'photo'): Promise<FavoritesState> {
+  const res = await directoryFetch(`/api/favorites?kind=${kind}`)
   return parseJSON<FavoritesState>(res)
 }
 
-export async function setPhotoStarred(filename: string, starred: boolean): Promise<StarResponse> {
-  const res = await directoryFetch(`/api/photos/${encodeURIComponent(filename)}/star`, {
+export async function setPhotoStarred(filename: string, starred: boolean, kind: MediaKind = 'photo'): Promise<StarResponse> {
+  const res = await directoryFetch(`/api/photos/${encodeURIComponent(filename)}/star?kind=${kind}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ starred }),
@@ -462,4 +500,11 @@ export async function startDirectoryPreviewWarmup(): Promise<PreviewWarmupStatus
 export async function cancelPreviewWarmup(): Promise<PreviewWarmupStatus> {
   const res = await directoryFetch(`/api/preview/warmup?cancel=1`, { method: 'POST' })
   return parseJSON<PreviewWarmupStatus>(res)
+}
+
+export function directoryMediaUrl(path: string) {
+  if (!directoryId) throw new Error('Folder configuration is still loading')
+  const url = new URL(path, window.location.origin)
+  url.searchParams.set('dir', directoryId)
+  return url.pathname + url.search
 }

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prtvi/sorta/internal/models"
 	"github.com/prtvi/sorta/internal/scanner"
 )
 
@@ -207,5 +208,52 @@ func TestScanDeviceWithoutCaptureTime(t *testing.T) {
 	photos, err := scanner.ScanBucketDir(dir, "/photos/liked/")
 	if err != nil || len(photos) != 1 || photos[0].Camera != "SONY ILCE-6400" || photos[0].TakenAt != "" {
 		t.Fatalf("got %+v, %v", photos, err)
+	}
+}
+
+func TestVideoCandidates(t *testing.T) {
+	dir := t.TempDir()
+	check := func(want int) []models.Photo {
+		t.Helper()
+		clips, err := scanner.ScanMedia(dir, "", models.VideoKind)
+		if err != nil || len(clips) != want {
+			t.Fatalf("clips %v, err %v", clips, err)
+		}
+		count, err := scanner.CountMedia(dir, models.VideoKind)
+		if err != nil || count != want {
+			t.Fatalf("count %d, err %v", count, err)
+		}
+		return clips
+	}
+	check(0)
+	if err := os.Mkdir(filepath.Join(dir, "liked"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	stamp := time.Unix(100, 0)
+	for _, name := range []string{"a.Mp4", "b.MOV", "c.m4v", "d.mkv", "e.avi", "f.webm", "g.MTS", "h.m2ts", "i.MXF", "ignored.mp4.bak", "liked/hidden.mov"} {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte("clip"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		when := stamp
+		if name == "i.MXF" {
+			when = stamp.Add(-time.Second)
+		}
+		if err := os.Chtimes(path, when, when); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clips := check(9)
+	if clips[0].Name != "i.MXF" || clips[1].Name != "a.Mp4" {
+		t.Fatal(clips)
+	}
+	for _, clip := range clips {
+		if clip.Kind != models.VideoKind || clip.Video == nil || clip.Video.SizeBytes == nil || *clip.Video.SizeBytes != 4 || clip.Camera != "" || clip.TakenAt != "" || clip.URL != "" {
+			t.Fatal(clip)
+		}
+	}
+	photos, err := scanner.ScanRoot(dir)
+	if err != nil || len(photos) != 0 {
+		t.Fatal(photos, err)
 	}
 }

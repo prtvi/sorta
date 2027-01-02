@@ -417,3 +417,121 @@ func TestListLibraryBucket(t *testing.T) {
 		t.Fatalf("url %s", photos[0].URL)
 	}
 }
+
+func TestPairCollisionAndUndo(t *testing.T) {
+	root := t.TempDir()
+	store, err := filesystem.NewStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = store.EnsureClassificationDirs(); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(root, name), []byte(name), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"a.JPG", "a.ARW", "a.MOV", "liked/a.ARW"} {
+		write(name)
+	}
+	rec, err := store.MoveBetweenBuckets("a.JPG", models.BucketRoot, models.BucketLiked)
+	if err != nil || rec.Filename != "a (1).JPG" {
+		t.Fatal(rec, err)
+	}
+	write("a.JPG")
+	write("a (1).ARW")
+	if err := os.Rename(rec.Companions[0].Destination, filepath.Join(root, "held")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.UndoMove(*rec); err == nil {
+		t.Fatal("split incomplete pair")
+	}
+	if err := os.Rename(filepath.Join(root, "held"), rec.Companions[0].Destination); err != nil {
+		t.Fatal(err)
+	}
+	if name, err := store.UndoMove(*rec); err != nil || name != "a (2).JPG" {
+		t.Fatal(name, err)
+	}
+	for name, want := range map[string]string{"a (2).ARW": "a.ARW", "a (2).JPG": "a.JPG", "a (1).ARW": "a (1).ARW", "liked/a.ARW": "liked/a.ARW", "a.MOV": "a.MOV"} {
+		if data, err := os.ReadFile(filepath.Join(root, name)); err != nil || string(data) != want {
+			t.Fatal(name, err)
+		}
+	}
+}
+
+func TestLinkedBucketRejected(t *testing.T) {
+	root, other := t.TempDir(), t.TempDir()
+	s, err := filesystem.NewStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "x.mov"), []byte("movie"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := s.MoveBetweenBuckets("x.mov", models.BucketRoot, models.BucketLiked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	liked := filepath.Join(root, "liked")
+	if err := os.Rename(liked, filepath.Join(other, "saved")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(other, "saved"), liked); err != nil {
+		t.Skip(err)
+	}
+	if _, err = s.UndoMove(*rec); err == nil {
+		t.Fatal("undo followed linked bucket")
+	}
+	if _, err = s.MoveBetweenBuckets("x.mov", models.BucketLiked, models.BucketRoot); err == nil {
+		t.Fatal("linked source")
+	}
+	if err := os.WriteFile(filepath.Join(root, "y.jpg"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.MoveBetweenBuckets("y.jpg", models.BucketRoot, models.BucketLiked); err == nil {
+		t.Fatal("linked destination")
+	}
+}
+
+func TestUnpairedPhotoAvoidsUnrelatedRaw(t *testing.T) {
+	root := t.TempDir()
+	store, err := filesystem.NewStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = store.EnsureClassificationDirs(); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(root, name), []byte(name), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("solo.jpg")
+	write("liked/SOLO.arw")
+	write("liked/solo (1).ARW")
+	first, err := store.MoveBetweenBuckets("solo.jpg", models.BucketRoot, models.BucketLiked)
+	if err != nil || first.Filename != "solo (2).jpg" {
+		t.Fatal(first, err)
+	}
+	second, err := store.MoveBetweenBuckets(first.Filename, models.BucketLiked, models.BucketSharing)
+	if err != nil || len(second.Companions) != 0 {
+		t.Fatal(second, err)
+	}
+	if _, err = store.UndoMove(*second); err != nil {
+		t.Fatal(err)
+	}
+	write("solo.ARW")
+	name, err := store.UndoMove(*first)
+	if err != nil || name != "solo (1).jpg" {
+		t.Fatal(name, err)
+	}
+	for _, path := range []string{"liked/SOLO.arw", "liked/solo (1).ARW", "solo.ARW"} {
+		if data, err := os.ReadFile(filepath.Join(root, path)); err != nil || string(data) != path {
+			t.Fatal(path, err)
+		}
+	}
+}

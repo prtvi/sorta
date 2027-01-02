@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 
 	"github.com/prtvi/sorta/internal/filesystem"
@@ -50,7 +51,12 @@ func (d *directories) handler() http.Handler {
 	mux.HandleFunc("POST /api/config/choose", d.change)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		d.mu.RLock()
-		defer d.mu.RUnlock()
+		locked := true
+		defer func() {
+			if locked {
+				d.mu.RUnlock()
+			}
+		}()
 		id := r.Header.Get("X-Sorta-Directory")
 		if id == "" {
 			id = r.URL.Query().Get("dir")
@@ -63,7 +69,14 @@ func (d *directories) handler() http.Handler {
 			writeError(w, http.StatusServiceUnavailable, "ROOT_NOT_SET", "Photo directory not configured")
 			return
 		}
-		d.routes.ServeHTTP(w, r)
+		routes := d.routes
+		// Long range responses stay bound to the original server and file
+		// descriptor, without preventing a folder change.
+		if (r.Method == "GET" || r.Method == "HEAD") && strings.HasPrefix(r.URL.Path, "/api/video/") && strings.HasSuffix(r.URL.Path, "/stream") {
+			d.mu.RUnlock()
+			locked = false
+		}
+		routes.ServeHTTP(w, r)
 	})
 	return mux
 }
@@ -126,9 +139,23 @@ func (d *directories) change(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "SETUP_FAILED", "Could not create classification folders")
 			return
 		}
-		d.active.cancelWarmup()
-		d.active.warmJobs.Wait()
+		d.stopJobs()
 		d.activate(New(store))
 	}
 	writeJSON(w, http.StatusOK, d.config)
+}
+
+// stopJobs runs under the directory write lock after requests have drained.
+func (d *directories) stopJobs() {
+	if d.active.video != nil {
+		d.active.video.Close()
+	}
+	d.active.cancelWarmup()
+	d.active.warmJobs.Wait()
+}
+
+func (d *directories) close() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.stopJobs()
 }

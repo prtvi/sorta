@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"embed"
 	"flag"
 	"fmt"
@@ -10,8 +11,10 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/prtvi/sorta/internal/filesystem"
@@ -28,9 +31,9 @@ func main() {
 	addr := flag.String("addr", "127.0.0.1:8080", "HTTP listen address (localhost only by default)")
 	noOpen := flag.Bool("no-open", false, "Do not open the browser automatically")
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: sorta [flags] [photo-directory]\n\n")
-		fmt.Fprintf(os.Stderr, "Local-first photo culling. Classifies photos into liked/, shortlisted/, posting/, sharing/, disliked/. Posted finals live in posted/ (Finder-managed).\n\n")
-		fmt.Fprintf(os.Stderr, "If photo-directory is omitted, the UI opens a folder picker on first open.\n\n")
+		fmt.Fprintf(os.Stderr, "Usage: sorta [flags] [media-directory]\n\n")
+		fmt.Fprintf(os.Stderr, "Local-first photo and video culling. Classifies originals into liked/, shortlisted/, posting/, sharing/, disliked/. Posted finals live in posted/ (Finder-managed).\n\n")
+		fmt.Fprintf(os.Stderr, "If media-directory is omitted, the UI opens a folder picker on first open.\n\n")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -52,7 +55,7 @@ func main() {
 		}
 	}
 
-	api := server.New(store).Handler()
+	api, cleanup := server.New(store).HandlerWithShutdown()
 	handler := http.Handler(api)
 
 	if distFS, err := fs.Sub(webDist, "webdist"); err == nil {
@@ -85,7 +88,17 @@ func main() {
 		}()
 	}
 
-	if err := http.Serve(listener, handler); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	srv := &http.Server{Handler: handler}
+	go func() {
+		<-ctx.Done()
+		stop()
+		_ = srv.Close()
+	}()
+	err = srv.Serve(listener)
+	cleanup()
+	if err != nil && err != http.ErrServerClosed {
 		log.Fatalf("server: %v", err)
 	}
 }

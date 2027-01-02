@@ -30,29 +30,32 @@ const CULL_QUIPS = [
 type Props = {
   status: PreviewWarmupStatus | null
   scanning?: boolean
-  mode?: 'library' | 'cull'
+  mode?: 'library' | 'cull' | 'video'
   onSkip?: () => void
 }
 
 export default function ThumbWarmupScreen({ status, scanning, mode = 'library', onSkip }: Props) {
+  const video = mode === 'video'
   const quips = mode === 'cull' ? CULL_QUIPS : LIBRARY_QUIPS
   const [quipIndex, setQuipIndex] = useState(0)
 
   useEffect(() => {
     setQuipIndex(0)
+    if (video) return
     const id = window.setInterval(() => {
       setQuipIndex((i) => (i + 1) % quips.length)
     }, 2800)
     return () => window.clearInterval(id)
-  }, [quips.length, mode])
+  }, [quips.length, mode, video])
 
   const total = status?.total ?? 0
   const ready = status?.ready ?? 0
   const pending = status?.pending ?? 0
   const failed = status?.failed ?? 0
-  const pct = total > 0 ? Math.min(100, Math.round((ready / total) * 100)) : scanning ? 0 : 100
+  const completed = video ? ready + failed : ready
+  const pct = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : scanning ? 0 : 100
   const title =
-    mode === 'cull' ? 'Preparing thumbnails & previews' : 'Brewing your library'
+    video ? 'Preparing video thumbnails' : mode === 'cull' ? 'Preparing thumbnails & previews' : 'Brewing your library'
 
   return (
     <div className="thumb-warmup" role="status" aria-live="polite" aria-busy="true">
@@ -77,7 +80,7 @@ export default function ThumbWarmupScreen({ status, scanning, mode = 'library', 
 
         <h2 className="thumb-warmup-title">{title}</h2>
         <p className="thumb-warmup-quip" key={`${mode}-${quipIndex}`}>
-          {scanning && (!status || total === 0) ? 'Counting frames in the folder…' : quips[quipIndex]}
+          {scanning && (!status || total === 0) ? 'Counting frames in the folder…' : video ? 'Saving one still per clip for the Library…' : quips[quipIndex]}
         </p>
 
         <div className="thumb-warmup-meter">
@@ -97,12 +100,12 @@ export default function ThumbWarmupScreen({ status, scanning, mode = 'library', 
                 {failed > 0 ? ` · ${failed} skipped` : ''}
               </span>
               <span className="thumb-warmup-sep">·</span>
-              <span>{total} photos</span>
+              <span>{total} {video ? (total === 1 ? 'video' : 'videos') : 'photos'}</span>
             </>
           )}
         </div>
 
-        {onSkip && pending > 0 && (
+        {onSkip && (pending > 0 || (video && scanning)) && (
           <button type="button" className="thumb-warmup-skip" onClick={onSkip}>
             Browse anyway
           </button>
